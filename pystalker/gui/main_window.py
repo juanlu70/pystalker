@@ -553,16 +553,62 @@ class PyStalkerWindow(QMainWindow):
             return
         limit_date = qdate.toPyDate()
         chart_view = tab.chart_view
+        # THE PERSPECTIVE SURVIVES THE SET TOO (the user's request): the
+        # replot resets to the default view, so the user's window is
+        # captured first and put back after - following the right edge
+        # with the same span when the view sat at it, kept exactly when
+        # left of it, and the y refit to the newly visible bars (an
+        # arbitrary date jump can change what is visible entirely - an
+        # exact y could leave the candles outside the frame)
+        old_len = len(chart_view.df) if chart_view.df is not None else 0
+        view_state = chart_view.get_view_state()
         chart_view.set_limit_date(limit_date)
         self._apply_limit_filter(tab)
+        self._restore_limit_view(chart_view, view_state, old_len)
     
     def on_limit_date_clear(self):
         tab = self.chart_tabs.get_current_tab()
         if not tab or not tab.symbol:
             return
         chart_view = tab.chart_view
+        # the same keeper: clearing the limit extends the data - a view
+        # at the edge follows the newly revealed bars, the rest is kept
+        old_len = len(chart_view.df) if chart_view.df is not None else 0
+        view_state = chart_view.get_view_state()
         chart_view.clear_limit_date()
         self._apply_limit_filter(tab)
+        self._restore_limit_view(chart_view, view_state, old_len)
+    
+    def _restore_limit_view(self, chart_view, view_state, old_len):
+        """The Set/Clear view keeper (the Advance keeps its own, tighter,
+        one-bar restore): the user's x window is put back after the
+        replot's default view - following the right edge with the same
+        span when the view sat at it (the newly revealed bars appear on
+        the right), kept exactly when left of it, clamped when the new
+        limit cut the window's right side - while the y refits to the
+        newly visible bars via set_view_state's None-y branch."""
+        if not view_state or chart_view.df is None or not len(chart_view.df):
+            return
+        new_len = len(chart_view.df)
+        x_min, x_max = view_state['x_range']
+        span = x_max - x_min
+        if x_max >= old_len - 0.5:
+            # the view sat at the right edge: follow it to the new edge
+            # with the same span (this check comes FIRST - a shrinking
+            # limit can leave the whole old window beyond the new data,
+            # and the edge is still the edge)
+            x_min = max(0.0, new_len - span)
+            x_max = new_len
+        elif x_min >= new_len:
+            # the old window sat entirely beyond the new limit and was
+            # not at the edge: nothing of it survives - keep the
+            # replot's default view
+            return
+        else:
+            # a window left of the edge: kept exactly, clamped if the
+            # new limit cut its right side
+            x_max = min(x_max, new_len)
+        chart_view.set_view_state({'x_range': (x_min, x_max), 'y_range': None})
     
     def on_limit_date_advance(self):
         tab = self.chart_tabs.get_current_tab()
@@ -581,9 +627,23 @@ class PyStalkerWindow(QMainWindow):
         next_date = future.index[0]
         if hasattr(next_date, 'date'):
             next_date = next_date.date()
+        # THE PERSPECTIVE SURVIVES THE STEP (the user's request): the
+        # replot below resets to the default view, so the user's zoom is
+        # captured first and put back after - slid exactly ONE bar to
+        # the right only when the view sat at the right edge (so the new
+        # candle appears where the old last one was); a view left of the
+        # edge is kept untouched, exactly as it was
+        old_len = len(chart_view.df) if chart_view.df is not None else 0
+        view_state = chart_view.get_view_state()
         chart_view.set_limit_date(next_date)
         self.limit_date_edit.setDate(QDate(next_date.year, next_date.month, next_date.day))
         self._apply_limit_filter(tab)
+        if view_state:
+            state = dict(view_state)
+            x_min, x_max = state['x_range']
+            if x_max >= old_len - 0.5:
+                state['x_range'] = (x_min + 1.0, x_max + 1.0)
+            chart_view.set_view_state(state)
     
     def _apply_limit_filter(self, tab):
         from ..core.indicators import IndicatorManager

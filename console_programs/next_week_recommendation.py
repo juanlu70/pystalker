@@ -26,8 +26,13 @@ week's data and ranks the candidates for the NEXT week:
        the measurable weeks - so the fuel is the volatility
        predictor's stored call for the next trading day: the journal
        (volatility_predictions, its latest row) on a live run, the
-       honest as-of walk (volatility_accuracy_days) with --date.
-       Run volatility_prediction.py first for a fresh journal.
+       honest as-of walk (volatility_accuracy_days) with --date. Run
+       volatility_prediction.py first for a fresh journal. WITH --DATE
+       THE PROGRAM SEES ONLY WHAT EXISTED BY THAT DATE: the bars are
+       cut at the date, and the journal rows made after it are
+       invisible (the latest row made on or before it is the freshest
+       legal call) - so a past recommendation can be checked exactly
+       as it would have been made, with no future leaking in.
   RULE 4 THE DIRECTION IS NOT FORECAST - the report's honest split:
        from this exact setup the 2026 winners went 13 continuations
        and 13 snapbacks (a coin flip), and the regime label persisted
@@ -195,20 +200,31 @@ def cluster_of(symbol, vehicle):
     return 'other', 1
 
 
-def latest_fuel(conn, symbol, first_day):
+def latest_fuel(conn, symbol, first_day, as_of=None):
     """(pred_vol, prob, source, prediction_date) - the honest call for
     the first trading day after the anchor: the as-of walk first (only
-    when that day is known, the --date runs), the journal as the
-    fallback (the live runs: its latest row is the freshest call)."""
+    when that day is known, the --date runs - each walk row was made
+    with only the data known by its own day), the journal as the
+    fallback (the live runs: its latest row is the freshest call).
+    With --date, ONLY WHAT EXISTED BY THAT DATE: the journal rows made
+    after the as-of day are INVISIBLE (the latest row made on or
+    before it is the freshest legal call - checking a past
+    recommendation must not see the future)."""
     if first_day:
         row = conn.execute(
             'SELECT pred_vol, prob FROM volatility_accuracy_days '
             'WHERE symbol = ? AND predicted_for = ?', (symbol, first_day)).fetchone()
         if row and row[0] is not None:
             return row[0], row[1], 'the as-of walk', first_day
-    rows = conn.execute(
-        'SELECT predicted_vol, prob_high, predicted_date FROM volatility_predictions '
-        'WHERE symbol = ? ORDER BY made_at DESC LIMIT 1', (symbol,)).fetchall()
+    if as_of:
+        rows = conn.execute(
+            'SELECT predicted_vol, prob_high, predicted_date FROM volatility_predictions '
+            'WHERE symbol = ? AND made_at <= ? ORDER BY made_at DESC LIMIT 1',
+            (symbol, as_of + 'T23:59:59')).fetchall()
+    else:
+        rows = conn.execute(
+            'SELECT predicted_vol, prob_high, predicted_date FROM volatility_predictions '
+            'WHERE symbol = ? ORDER BY made_at DESC LIMIT 1', (symbol,)).fetchall()
     if rows:
         return rows[0][0], rows[0][1], 'the journal', rows[0][2]
     return None, None, None, None
@@ -352,7 +368,8 @@ def main(argv=None):
                 if sl2 is not None:
                     vehicle, v_score = classify_vehicle(s, None, None, sl2, r2)
             cluster, c_score = cluster_of(s, vehicle)
-            pv, prob, src, date_f = latest_fuel(conn, s, first_day)
+            pv, prob, src, date_f = latest_fuel(conn, s, first_day,
+                                                as_of=args.date)
             e_score = min(abs(pct), 40.0) / 4.0
             f_score = (prob * 10.0) if prob is not None else 0.0
             total = v_score + e_score + f_score + c_score
