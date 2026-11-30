@@ -2297,7 +2297,9 @@ class ChartView(QWidget):
                     isinstance(x_min, (int, float)) and isinstance(x_max, (int, float)) and
                     x_max > x_min and (x_max - x_min) < data_len * 2 and
                     -data_len * 0.5 < x_min and x_max < data_len * 1.5):
-                    self.plot_widget.setXRange(x_min, x_max)
+                    # padding=0: the restore is EXACT (pyqtgraph's default
+                    # padding would re-expand the range by 2% each side)
+                    self.plot_widget.setXRange(x_min, x_max, padding=0)
                 else:
                     self._apply_default_view()
             except (TypeError, ValueError):

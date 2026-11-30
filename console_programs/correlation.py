@@ -41,6 +41,21 @@ correlation anywhere - not enough shared bars, or a flat series)
 last, sorted by name. --sort-by INDEX switches the sort to one index's
 column instead (the original behavior).
 
+--original-asset SYMBOL replaces the seven market indexes with ONE
+reference asset of the user's choice (the user's request: "take
+another different reference and compare with, for example, BTCUSDT
+for correlation, then show only the correlation with the BTCUSDT
+asset"): the reference must be an EXACT stored symbol, case-insensitive
+like every pystalker match (a typo or a substring errors - no
+substring guessing); both tables keep their shape with the
+single reference column, the final AVERAGE column is dropped (the
+mean of one correlation is that correlation - the rows sort by the
+reference's own column instead, and any --sort-by is silently
+ignored), and the seven market indexes count as compared assets in
+this mode (their default exclusion is only the trivial
+self-correlation with the columns) - only the reference itself is
+never a row.
+
 The correlation of a pair is computed over the bars BOTH series
 share (the dates present in the two histories - an asset and an
 index usually start at very different times), and a pair needs at
@@ -59,6 +74,8 @@ Usage:
   python console_programs/correlation.py --days 90
   python console_programs/correlation.py --asset AAPL
   python console_programs/correlation.py --min-shared 30 --days 250
+  python console_programs/correlation.py --original-asset BTCUSDT
+  python console_programs/correlation.py --original-asset BTCUSDT --days 90
   python console_programs/correlation.py --no-color
 """
 import argparse
@@ -152,14 +169,17 @@ def correlation(a_map, i_map, last_n, min_shared):
     return r if np.isfinite(r) else None
 
 
-def print_table(rows, index_data, basis, args, use_color):
+def print_table(rows, index_data, basis, args, use_color, show_average=True):
     """One of the two sections' tables: one row per asset, one column
-    per index plus the final AVERAGE column (the mean of the row's
-    available correlations - the user's request), the rows sorted by
-    the AVERAGE (the default) or by the correlation with one index
-    (--sort-by), the HIGHEST value first, the rows without that value
-    last (by name). basis is 'returns' or 'levels'; the color coding:
-    green positive, red negative, '-' plain."""
+    per reference (the seven market indexes, or the ONE asset chosen
+    with --original-asset) plus the final AVERAGE column when
+    show_average (the --original-asset mode drops it: the mean of one
+    correlation is that correlation - the rows sort by the reference's
+    own column), the rows sorted by the AVERAGE (the default) or by the
+    correlation with one column (--sort-by), the HIGHEST value first,
+    the rows without that value last (by name). basis is 'returns' or
+    'levels'; the color coding: green positive, red negative, '-'
+    plain."""
     driver = args.sort_by          # None: the AVERAGE column sorts
     has_driver = (driver is not None
                   and any(i['symbol'] == driver for i in index_data))
@@ -188,7 +208,9 @@ def print_table(rows, index_data, basis, args, use_color):
             -(averages[r['symbol']] or 0.0),
             r['name'].casefold(), r['symbol']))
 
-    headers = [i['name'] for i in index_data] + ['AVERAGE']
+    headers = [i['name'] for i in index_data]
+    if show_average:
+        headers.append('AVERAGE')
     name_w = max([len('ASSET')] + [len(r['name']) for r in rows_sorted])
     # '+0.87' / '-1.00': the widest value is 5 characters
     col_ws = [max(len(h), 5) for h in headers]
@@ -199,16 +221,17 @@ def print_table(rows, index_data, basis, args, use_color):
         # pad first, colorize after: the f-string widths would count the
         # invisible ANSI escape characters otherwise
         line = f"{r['name']:<{name_w}}"
-        for idx, w in zip(index_data, col_ws[:-1]):
+        for idx, w in zip(index_data, col_ws[:len(index_data)]):
             v = r[basis][idx['symbol']]
             cell = '-' if v is None else f"{v:+.2f}"
             color = None if v is None else (GREEN if v >= 0 else RED)
             line += '  ' + colored(f"{cell:>{w}}", color, use_color)
-        # the final AVERAGE column
-        v = averages[r['symbol']]
-        cell = '-' if v is None else f"{v:+.2f}"
-        color = None if v is None else (GREEN if v >= 0 else RED)
-        line += '  ' + colored(f"{cell:>{col_ws[-1]}}", color, use_color)
+        if show_average:
+            # the final AVERAGE column
+            v = averages[r['symbol']]
+            cell = '-' if v is None else f"{v:+.2f}"
+            color = None if v is None else (GREEN if v >= 0 else RED)
+            line += '  ' + colored(f"{cell:>{col_ws[-1]}}", color, use_color)
         print(line)
 
     if has_driver:
@@ -251,27 +274,69 @@ def run(args):
             print("The database has no assets yet - download some data first.")
             sys.exit(1)
 
-        # the index columns: an index without price data is omitted
-        # (noted at the end); an asset that is not in the symbols table
-        # but has a bars table still counts (its data is there)
-        index_data, omitted = [], []
-        for sym in INDEX_SYMBOLS:
-            closes = load_series(conn, sym)
-            if not closes:
-                omitted.append(sym)
-                continue
-            index_data.append({'symbol': sym,
-                               'name': get_display_name(conn, sym) or sym,
-                               'closes': closes,
-                               'returns': daily_returns(closes)})
+        # the correlation columns: the seven market indexes by default,
+        # or the ONE asset the user chose with --original-asset (the
+        # user's request: "take another different reference and compare
+        # with, for example, BTCUSDT for correlation, then show only
+        # the correlation with the BTCUSDT asset"). The reference must
+        # be an EXACT stored symbol, case-insensitive (a typo or a
+        # substring errors - no substring guessing); with it the final AVERAGE column is dropped (the
+        # mean of one correlation is that correlation - the rows sort
+        # by the reference's own column, so any --sort-by is silently
+        # ignored), and the market indexes count as compared assets in
+        # this mode (their default exclusion is only the trivial
+        # self-correlation with the columns) - only the reference
+        # itself is never a row.
+        show_average = True
+        if args.original_asset:
+            typed = args.original_asset.strip()
+            # the exact stored symbol, case-insensitive like every
+            # pystalker match (resolve_asset's convention) - but the
+            # WHOLE symbol: a substring is a typo here, it errors
+            ref = next((s for s in symbols if s.lower() == typed.lower()),
+                       None)
+            if ref is None:
+                sys.exit(f"\"{typed}\" is not an asset in the database - the "
+                         "--original-asset reference must be an exact "
+                         "stored symbol")
+            ref_closes = load_series(conn, ref)
+            if not ref_closes:
+                sys.exit(f"The reference asset {ref} has no price data in "
+                         "the database")
+            index_data = [{'symbol': ref,
+                           'name': get_display_name(conn, ref) or ref,
+                           'closes': ref_closes,
+                           'returns': daily_returns(ref_closes)}]
+            omitted = []
+            show_average = False
+            args.sort_by = ref      # --sort-by silently gives way
+        else:
+            # an index without price data is omitted (noted at the
+            # end); an asset that is not in the symbols table but has a
+            # bars table still counts (its data is there)
+            index_data, omitted = [], []
+            for sym in INDEX_SYMBOLS:
+                closes = load_series(conn, sym)
+                if not closes:
+                    omitted.append(sym)
+                    continue
+                index_data.append({'symbol': sym,
+                                   'name': get_display_name(conn, sym) or sym,
+                                   'closes': closes,
+                                   'returns': daily_returns(closes)})
         if not index_data:
             print("None of the market indexes ("
                   + ", ".join(INDEX_SYMBOLS)
                   + ") has price data in the database.")
             sys.exit(1)
 
-        # every asset except the indexes themselves (they are the columns)
-        assets = [s for s in symbols if s not in INDEX_SYMBOLS]
+        # every asset except the columns themselves: the seven market
+        # indexes in the default mode (their correlation with their own
+        # column is the trivial +1.00), only the reference with
+        # --original-asset (the indexes count as compared assets then)
+        excluded = ({index_data[0]['symbol']} if args.original_asset
+                    else set(INDEX_SYMBOLS))
+        assets = [s for s in symbols if s not in excluded]
         if args.asset:
             text = args.asset.strip().lower()
             assets = [s for s in assets
@@ -301,8 +366,10 @@ def run(args):
             newest = max(newest, max(idx['closes']))
 
         if args.asset and not rows and not skipped:
-            print(f"No asset matches \"{args.asset}\" "
-                  "(the market indexes themselves are never compared)")
+            never = ("the reference asset itself is never compared"
+                     if args.original_asset else
+                     "the market indexes themselves are never compared")
+            print(f"No asset matches \"{args.asset}\" ({never})")
             sys.exit(0)
         if not rows:
             print("No assets with price data in the database")
@@ -332,8 +399,12 @@ def run(args):
             scope += f" - the last {args.days} shared bars of each pair"
         if args.min_shared != MIN_SHARED_DEFAULT:
             scope += (f" - at least {args.min_shared} shared bars")
-        print(f"Asset correlations {day} - every asset against the market "
-              f"index columns{scope}:")
+        if args.original_asset:
+            print(f"Asset correlations {day} - every asset against "
+                  f"{driver_name}{scope}:")
+        else:
+            print(f"Asset correlations {day} - every asset against the market "
+                  f"index columns{scope}:")
         if args.sort_by is None:
             print("sorted by the AVERAGE of the index correlations, the "
                   "highest first; correlated over the bars both share, at "
@@ -352,14 +423,20 @@ def run(args):
                   f"have them)")
 
         print()
-        print(f"DAILY % RETURNS {day} - how each day's percent change "
-              f"matches the index's same-day percent change:")
-        print_table(rows, index_data, 'returns', args, use_color)
+        if args.original_asset:
+            print(f"DAILY % RETURNS {day} - how each day's percent change "
+                  f"matches {driver_name}'s same-day percent change:")
+        else:
+            print(f"DAILY % RETURNS {day} - how each day's percent change "
+                  f"matches the index's same-day percent change:")
+        print_table(rows, index_data, 'returns', args, use_color,
+                    show_average)
 
         print()
         print(f"CLOSE PRICE LEVELS {day} - the long-run travel together "
               f"of the raw closes:")
-        print_table(rows, index_data, 'levels', args, use_color)
+        print_table(rows, index_data, 'levels', args, use_color,
+                    show_average)
 
         if omitted or skipped:
             print("\nSkipped:")
@@ -385,7 +462,15 @@ def main(argv=None):
                         help="sort by one index's correlation instead of the "
                              "AVERAGE column (default: sorted by the "
                              "AVERAGE, the last column; one of: "
-                             + ", ".join(INDEX_SYMBOLS) + ")")
+                             + ", ".join(INDEX_SYMBOLS)
+                             + "; silently ignored with --original-asset)")
+    parser.add_argument('--original-asset', default=None, metavar='SYMBOL',
+                        help="compare every asset against this ONE exact "
+                             "stored symbol instead of the market indexes "
+                             "(e.g. BTCUSDT): both tables keep their shape "
+                             "with the single reference column, the AVERAGE "
+                             "column is dropped and the rows sort by the "
+                             "reference's own column")
     parser.add_argument('--days', type=int, default=None, metavar='N',
                         help="limit each pair to its last N shared bars "
                              "(default: the whole shared history)")

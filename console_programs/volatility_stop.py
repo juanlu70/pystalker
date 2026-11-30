@@ -15,7 +15,10 @@ call for the next trading day (the same fuel the strategy selects on):
               honest as-of walk volatility_accuracy_days with --date),
               falling back to the REALIZED volatility (the standard
               deviation of the last 20 daily returns) when nothing is
-              stored, flagged as the fallback.
+              stored, flagged as the fallback. WITH --DATE ONLY WHAT
+              EXISTED BY THAT DATE IS VISIBLE: the journal rows made
+              after it are invisible (the latest row made on or
+              before it is the freshest legal call).
 
 THE CALIBRATED BEST STOP: K = 2.0x sigma_day. Measured on the 48 weekly
 winners of 2026 (the analysis behind docs/all_2026_best_performing.md):
@@ -118,11 +121,15 @@ def resolve_asset(conn, text, symbols):
             if t in s.lower() or t in (get_display_name(conn, s) or '').lower()]
 
 
-def predicted_vol(conn, symbol, raw_ts, anchor_ts):
+def predicted_vol(conn, symbol, raw_ts, anchor_ts, as_of=None):
     """(sigma, source, date, stale) - the honest predicted daily
     volatility: the as-of walk for the next trading day after the
     anchor (raw_ts: the UNFILTERED bars - with --date the future bars
-    live beyond the cutoff), then the journal's latest row, then None."""
+    live beyond the cutoff), then the journal's latest row, then None.
+    With --date, ONLY WHAT EXISTED BY THAT DATE: the journal rows made
+    after the as-of day are invisible (the latest row made on or
+    before it is the freshest legal call - no future leaking into a
+    past check)."""
     nxt = raw_ts[raw_ts > anchor_ts]
     first_day = (datetime.fromtimestamp(int(nxt[0])).strftime('%Y-%m-%d')
                  if len(nxt) else None)
@@ -132,10 +139,16 @@ def predicted_vol(conn, symbol, raw_ts, anchor_ts):
             'WHERE symbol = ? AND predicted_for = ?', (symbol, first_day)).fetchone()
         if row and row[0] is not None:
             return abs(row[0]), f"the as-of walk (prob_high {row[1]:.2f})", first_day, False
-    rows = conn.execute(
-        'SELECT predicted_vol, prob_high, predicted_date, made_at '
-        'FROM volatility_predictions WHERE symbol = ? '
-        'ORDER BY made_at DESC LIMIT 1', (symbol,)).fetchall()
+    if as_of:
+        rows = conn.execute(
+            'SELECT predicted_vol, prob_high, predicted_date, made_at '
+            'FROM volatility_predictions WHERE symbol = ? AND made_at <= ? '
+            'ORDER BY made_at DESC LIMIT 1', (symbol, as_of + 'T23:59:59')).fetchall()
+    else:
+        rows = conn.execute(
+            'SELECT predicted_vol, prob_high, predicted_date, made_at '
+            'FROM volatility_predictions WHERE symbol = ? '
+            'ORDER BY made_at DESC LIMIT 1', (symbol,)).fetchall()
     if rows and rows[0][0] is not None:
         stale = (first_day is not None and rows[0][2] != first_day)
         return (abs(rows[0][0]),
@@ -214,7 +227,8 @@ def main(argv=None):
         name = get_display_name(conn, symbol) or symbol
 
         sigma, source, sigma_date, stale = predicted_vol(conn, symbol,
-                                                         raw_ts, float(ts[-1]))
+                                                         raw_ts, float(ts[-1]),
+                                                         as_of=args.date)
         realized = None
         if len(c) >= 21:
             rets = (c[-21:] / c[-22:-1] - 1) * 100
