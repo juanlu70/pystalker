@@ -5,6 +5,11 @@ numpy>=1.21.0
 TA-Lib>=0.4.28
 pyqtgraph>=0.13.0
 
+# the app's ML Predict (XGBoost) indicator (pystalker/core/indicators.py;
+# the import stays optional in the code - environments without it keep
+# warning and skipping the indicator instead of breaking)
+xgboost>=2.0.0
+
 # the console programs' machine-learning stack (the volatility
 # prediction, prob_target, the supertrend flip study, the supertrend
 # trade suite)
