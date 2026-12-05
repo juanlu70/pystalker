@@ -129,12 +129,18 @@ class PyStalkerWindow(QMainWindow):
         
         total = len(open_tabs)
         if total > 0:
-            if current_tab and current_tab in open_tabs:
-                open_tabs.remove(current_tab)
-                open_tabs.insert(0, current_tab)
+            # THE SAVED ORDER IS THE USER'S OWN SORT (the dragged tabs):
+            # the current tab still loads first (the fast startup), and
+            # every other tab inserts AT ITS SAVED POSITION - the ones
+            # that belong before the current push it to its own saved
+            # place as they insert, so the restart reopens the tabs
+            # exactly where the user left them
+            saved_index = {sym: i for i, sym in enumerate(open_tabs)}
+            first = (current_tab if current_tab in saved_index
+                     else open_tabs[0])
             
             # Load and show the current (first) tab immediately
-            symbol = open_tabs[0]
+            symbol = first
             self.statusBar().showMessage(f"Loading {symbol}...")
             QApplication.processEvents()
             
@@ -151,9 +157,10 @@ class PyStalkerWindow(QMainWindow):
             progress.setRange(0, total)
             progress.setValue(1)
             
-            # Load remaining tabs one at a time via deferred events
-            background_tabs = open_tabs[1:]
-            self._bg_queue = [(sym, bull_color, bear_color, settings) for sym in background_tabs]
+            # Load remaining tabs one at a time via deferred events,
+            # each at its saved position
+            background_tabs = [s for s in open_tabs if s != first]
+            self._bg_queue = [(sym, saved_index[sym], bull_color, bear_color, settings) for sym in background_tabs]
             self._bg_progress = progress
             self._bg_total = total
             self._bg_index = 0
@@ -170,7 +177,7 @@ class PyStalkerWindow(QMainWindow):
             self._finish_bg_loading()
             return
         
-        symbol, bull_color, bear_color, settings = self._bg_queue.pop(0)
+        symbol, tab_index, bull_color, bear_color, settings = self._bg_queue.pop(0)
         self._bg_index += 1
         
         self.statusBar().showMessage(f"Loading {symbol}...")
@@ -178,7 +185,7 @@ class PyStalkerWindow(QMainWindow):
         cached_data = self.database.load_bars(symbol)
         if cached_data:
             self.assets.add_asset(symbol, cached_data)
-            self.load_chart(symbol, from_session_restore=True, bull_color=bull_color, bear_color=bear_color, set_current=False)
+            self.load_chart(symbol, from_session_restore=True, bull_color=bull_color, bear_color=bear_color, set_current=False, index=tab_index)
         
         tab = self.chart_tabs.tabs.get(symbol)
         if tab:
@@ -232,6 +239,9 @@ class PyStalkerWindow(QMainWindow):
         self.chart_tabs.colors_changed_global.connect(self.on_colors_changed_global)
         self.chart_tabs.current_changed.connect(self.on_chart_tab_changed)
         self.chart_tabs.indicatorPanelDoubleClicked.connect(self.on_indicator_panel_double_clicked)
+        # a dragged tab sorts the graphs to the user's taste - the
+        # session saves immediately, so the sorting survives restarts
+        self.chart_tabs.tab_moved.connect(self.save_session)
         main_splitter.addWidget(self.chart_tabs)
         
         main_splitter.setSizes([250, 750])
@@ -1195,7 +1205,7 @@ class PyStalkerWindow(QMainWindow):
         QMessageBox.critical(self, "Error", f"Failed to fetch data: {error_msg}")
         self.status_bar.showMessage("Download failed")
     
-    def load_chart(self, symbol: str, interval: str = '1d', from_session_restore: bool = False, bull_color: str = None, bear_color: str = None, set_current: bool = True):
+    def load_chart(self, symbol: str, interval: str = '1d', from_session_restore: bool = False, bull_color: str = None, bear_color: str = None, set_current: bool = True, index: int = None):
         asset = self.assets.get_asset(symbol)
         if not asset:
             cached_data = self.database.load_bars(symbol, interval)
@@ -1214,7 +1224,7 @@ class PyStalkerWindow(QMainWindow):
         self.current_symbol = symbol
         df = source.to_dataframe() if source else asset.to_dataframe()
         
-        tab, is_new = self.chart_tabs.add_chart_tab(symbol, interval, set_current=set_current, database=self.database)
+        tab, is_new = self.chart_tabs.add_chart_tab(symbol, interval, set_current=set_current, database=self.database, index=index)
         # the big graph box title shows the personalized name
         tab.chart_view.set_chart_title(self.database.get_display_name(symbol) or symbol)
         

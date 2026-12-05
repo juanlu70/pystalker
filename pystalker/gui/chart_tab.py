@@ -238,13 +238,25 @@ class ChartTabWidget(QTabWidget):
     current_changed = pyqtSignal(int)
     colors_changed_global = pyqtSignal(str, str)
     indicatorPanelDoubleClicked = pyqtSignal(str)
+    tab_moved = pyqtSignal()
     
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setTabsClosable(True)
+        # THE TABS DRAG TO REORDER (the user's request: "the ability to
+        # move the tab assets in the main big box to sort the graphs
+        # with my preferences"): Qt's native movable tab bar, and each
+        # move is announced (tab_moved) so the session stores the
+        # user's own sorting - it only fires on a real move (the
+        # user's drag), never on opening or closing a tab
+        self.tabBar().setMovable(True)
+        self.tabBar().tabMoved.connect(self._on_tab_moved)
         self.tabCloseRequested.connect(self.on_tab_close)
         self.currentChanged.connect(self.on_current_changed)
         self.tabs = {}
+    
+    def _on_tab_moved(self, from_index, to_index):
+        self.tab_moved.emit()
     
     def on_current_changed(self, index):
         if index >= 0:
@@ -263,7 +275,7 @@ class ChartTabWidget(QTabWidget):
             return self.widget(index)
         return None
     
-    def add_chart_tab(self, symbol: str, interval: str = '1d', set_current: bool = True, database=None):
+    def add_chart_tab(self, symbol: str, interval: str = '1d', set_current: bool = True, database=None, index=None):
         if symbol in self.tabs:
             tab = self.tabs[symbol]
             index = self.indexOf(tab)
@@ -279,7 +291,13 @@ class ChartTabWidget(QTabWidget):
         )
         tab.indicatorPanelDoubleClicked.connect(self.indicatorPanelDoubleClicked.emit)
         self.tabs[symbol] = tab
-        index = self.addTab(tab, symbol)
+        # index: the tab lands AT THAT POSITION of the bar (the session
+        # restore reopens the user's own sorting this way) instead of
+        # being appended at the end
+        if index is None:
+            index = self.addTab(tab, symbol)
+        else:
+            index = self.insertTab(index, tab, symbol)
         if set_current:
             self.setCurrentIndex(index)
         return tab, True
@@ -310,7 +328,16 @@ class ChartTabWidget(QTabWidget):
             self.chart_closed.emit(symbol)
     
     def get_open_tabs(self) -> list:
-        return list(self.tabs.keys())
+        # the VISUAL order of the tab bar - the user's own sorting (a
+        # dragged tab), not the dict's insertion order - so the session
+        # save and the restart restore keep the tabs exactly where the
+        # user put them
+        result = []
+        for i in range(self.count()):
+            tab = self.widget(i)
+            if tab and tab.symbol:
+                result.append(tab.symbol)
+        return result
     
     def get_current_symbol_from_tabs(self) -> str:
         tab = self.get_current_tab()
