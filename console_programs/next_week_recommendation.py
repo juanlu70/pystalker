@@ -40,7 +40,7 @@ week's data and ranks the candidates for the NEXT week:
        ASSET (the where, which the data really measured) and prints
        BOTH trade setups (the long entry and the short entry, each
        with its 2x-predicted-volatility stop, the calibration of
-       volatility_stop.py) instead of pretending to know the side.
+       volatility_target_stop.py) instead of pretending to know the side.
   RULE 5 THE CLUSTER: the winners clustered (22 distinct assets in 48
        weeks) - so the cluster is scored (the semis/AI complex that
        won 65% of the weeks first, then the other 2026 clusters) and
@@ -69,7 +69,7 @@ DB_DEFAULT = str(Path.home() / '.pystalker' / 'pystalker.db')
 
 # the report's stop calibration: 2x the predicted daily volatility let
 # 85% of the 2026 winners run (the median adverse excursion was only
-# 0.47x) - the level volatility_stop.py recommends
+# 0.47x) - the level volatility_target_stop.py recommends
 STOP_TIMES = 2.0
 
 # the 2026 clusters (docs/all_2026_best_performing.md, Rule 5): the
@@ -441,7 +441,7 @@ def main(argv=None):
         entry = best['close']
         sigma = best['pred_vol']
         print(f"\n  BOTH SIDES, each with its stop at {STOP_TIMES:g}x the "
-              f"predicted daily volatility (the volatility_stop.py "
+              f"predicted daily volatility (the volatility_target_stop.py "
               f"calibration: 2x let 85% of the 2026 winners run):")
         if sigma:
             long_stop = entry * (1 - STOP_TIMES * sigma / 100.0)
@@ -457,7 +457,7 @@ def main(argv=None):
                   f"account (no leverage)")
         else:
             print("    (no predicted volatility stored - run "
-                  "volatility_stop.py with the realized fallback)")
+                  "volatility_target_stop.py with the realized fallback)")
         print(f"\n  THE DIRECTION, honestly: from this exact setup the 2026 "
               f"winners split 13 momentum continuations and 13 snapback "
               f"reversals, and the regime label persisted only 43% of the "
