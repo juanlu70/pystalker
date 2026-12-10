@@ -5,15 +5,15 @@ fix_garbage_bars.py - Remove garbage daily bars from all assets
 Scans every asset's bars table for rows that cannot be real prices and
 deletes them:
 
-  1. non-numeric / non-positive prices (open, high, low or close NULL,
-     NaN, infinite or <= 0),
-  2. structurally broken candles (high < low, high below the body,
-     low above the body),
-  3. isolated extreme spikes: a bar priced more than --factor (default 50)
-     times the median of its neighbours (or less than 1/factor of it) - a
-     single absurd candle in an otherwise normal series (e.g. a 3,375,000
-     high on a $10 asset), unlike a genuine rally or crash whose
-     neighbouring candles climb or fall gradually.
+   1. non-numeric / non-positive prices (open, high, low or close NULL,
+      NaN, infinite or <= 0),
+   2. structurally broken candles (high < low, high below the body,
+      low above the body),
+   3. isolated extreme spikes: a bar priced more than --factor (default 50)
+      times the median of its neighbours (or less than 1/factor of it) - a
+      single absurd candle in an otherwise normal series (e.g. a 3,375,000
+      high on a $10 asset), unlike a genuine rally or crash whose
+      neighbouring candles climb or fall gradually.
 
 Every removed bar is printed (date + values + reason). The database is
 backed up first (a consistent SQLite snapshot, "<db>.bak-<timestamp>"),
@@ -21,26 +21,89 @@ and --dry-run reports without changing anything. The removed days come
 back clean on the next "update" if the data provider serves them
 properly now.
 
+The printed dates are the application's on every platform: the calendar
+day rendered in the system's local time (on Windows, whose calendar cannot
+render the epochs before 1970, a bar's calendar day is derived from the
+epoch itself).
+
 Run it while the pystalker program is closed.
 
+The flags follow the console programs' conventions: --db, --asset (ONE
+rule in every console program: the official symbol, its personalized
+display name, or an unambiguous part of either - an exact match wins),
+--factor, --dry-run and --no-color (this tool prints no colors - the flag
+exists for uniformity with the other console programs).
+
 Usage:
-  python console_programs/fix_garbage_bars.py
-  python console_programs/fix_garbage_bars.py --dry-run
-  python console_programs/fix_garbage_bars.py --asset AGPU
-  python console_programs/fix_garbage_bars.py --factor 100
-  python console_programs/fix_garbage_bars.py --db /path/to/pystalker.db
+   python console_programs/fix_garbage_bars.py
+   python console_programs/fix_garbage_bars.py --dry-run
+   python console_programs/fix_garbage_bars.py --asset AGPU
+   python console_programs/fix_garbage_bars.py --factor 100
+   python console_programs/fix_garbage_bars.py --db /path/to/pystalker.db
 """
 import argparse
 import math
 import sqlite3
 import statistics
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 DB_DEFAULT = str(Path.home() / '.pystalker' / 'pystalker.db')
 NEIGHBORS = 5        # bars on each side used to judge an isolated spike
 MIN_NEIGHBORS = 3    # fewer than this: not enough context, skip the check
+
+# ------------------------------------------------ the bar timestamps, any platform
+# The bars are stored as epoch seconds stamped at their calendar day's
+# local midnight and are rendered in the system's local time, exactly like
+# the application does. The WINDOWS calendar cannot render every epoch,
+# though: it refuses the ones before 1970 (OSError: [Errno 22] Invalid
+# argument - the assets with history since 1962 carry about 2,000 of them),
+# which Linux and macOS render without trouble. Where the platform's
+# calendar refuses an epoch, the bar's own calendar day is derived from
+# the epoch itself: the midnight nearest to the stamp (a daily bar is
+# stamped within half a day of its own midnight in every time zone) - the
+# date the capable platforms render in local time.
+EPOCH = datetime(1970, 1, 1)
+
+
+def bar_datetime(ts):
+    """The bar's local datetime - datetime.fromtimestamp, on any platform
+    (the note above)."""
+    ts = int(ts)
+    try:
+        return datetime.fromtimestamp(ts)
+    except (OSError, OverflowError, ValueError):
+        try:
+            return EPOCH + timedelta(days=(ts + 43200) // 86400)
+        except OverflowError:
+            raise ValueError(f"invalid bar timestamp: {ts}") from None
+
+
+def resolve_asset(assets, text):
+    """The asset behind an --asset value: THE ONE RULE of the console
+    programs - its official symbol, its personalized display name, or an
+    unambiguous part of either, all case-insensitive; an EXACT symbol or
+    display name wins over the parts. Exits with a clean message when
+    nothing matches or several do (the candidates are listed). assets:
+    (symbol, display name) pairs, the symbol standing in when an asset has
+    no display name."""
+    typed = text.strip().lower()
+    matches = ([(s, n) for s, n in assets
+                if typed and typed in (s.lower(), n.lower())]
+               or [(s, n) for s, n in assets
+                   if typed and (typed in s.lower() or typed in n.lower())])
+    if not matches:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in assets[:8])
+        print(f"Asset \"{text}\" is not in the database. Stored assets: {hint}"
+              f"{' ...' if len(assets) > 8 else ''}")
+        sys.exit(1)
+    if len(matches) > 1:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in matches[:8])
+        print(f"\"{text}\" matches several assets: {hint}"
+              f"{' ...' if len(matches) > 8 else ''} - be more specific")
+        sys.exit(1)
+    return matches[0]
 
 
 def backup_db(db_path):
@@ -58,6 +121,32 @@ def list_bars_tables(conn):
     cur = conn.cursor()
     cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_bars'")
     return sorted(r[0] for r in cur.fetchall())
+
+
+def display_name(conn, symbol):
+    """The personalized display name of a symbol, None when it has none
+    (read straight from the settings table - this program is standalone)."""
+    try:
+        row = conn.execute(
+            f'SELECT value FROM "{symbol}_settings" WHERE key = ?',
+            ('display_name',)).fetchone()
+        return row[0] if row and row[0] else None
+    except sqlite3.OperationalError:
+        return None
+
+
+def list_assets(conn, tables):
+    """(symbol, display name) per asset this program can reach: every asset
+    of the symbols table, plus any asset whose bars table still exists
+    though it left the symbols table (its data is there). The symbol stands
+    in when an asset has no display name."""
+    try:
+        symbols = [r[0] for r in conn.execute(
+            'SELECT symbol FROM symbols ORDER BY symbol').fetchall()]
+    except sqlite3.OperationalError:
+        symbols = []
+    known = dict.fromkeys(symbols + [t[:-len('_bars')] for t in tables])
+    return [(s, display_name(conn, s) or s) for s in known]
 
 
 def parse_value(value):
@@ -101,8 +190,8 @@ def garbage_rows(rows, factor):
         if i in reasons:
             continue
         neighbours = [closes[j] for j in range(max(0, i - NEIGHBORS),
-                                               min(len(rows), i + NEIGHBORS + 1))
-                       if j != i and j not in reasons]
+                                                min(len(rows), i + NEIGHBORS + 1))
+                        if j != i and j not in reasons]
         if len(neighbours) < MIN_NEIGHBORS:
             continue
         median = statistics.median(neighbours)
@@ -114,40 +203,47 @@ def garbage_rows(rows, factor):
                           f'vs neighbours ~{median:g})')
         elif min(o, h, l, c) < median / factor:
             reasons[i] = (f'isolated dip (bar down to {min(o, h, l, c):g} '
-                         f'vs neighbours ~{median:g})')
+                          f'vs neighbours ~{median:g})')
 
     return [(rows[i][0], rows[i][1], reasons[i])
             for i in sorted(reasons)]
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Remove garbage daily bars (non-numeric/non-positive prices, "
-                    "broken candles, isolated extreme spikes) from the pystalker database")
-    parser.add_argument('--db', default=DB_DEFAULT, help=f"path to the database (default: {DB_DEFAULT})")
+def build_parser(parser):
+    """This tool's flags (the console programs' conventions)."""
+    parser.add_argument('--db', default=DB_DEFAULT,
+                        help=f"path to the database (default: {DB_DEFAULT})")
     parser.add_argument('--asset', default=None,
-                        help="clean a single asset instead of all (the exact database symbol)")
+                        help="clean a single asset instead of all - its official "
+                             "symbol, its personalized display name, or an "
+                             "unambiguous part of either (an exact match wins)")
     parser.add_argument('--factor', type=float, default=50.0,
                         help="an isolated bar counts as garbage when it is this many times "
                              "its neighbours' median price (default: 50)")
     parser.add_argument('--dry-run', action='store_true',
                         help="report what would be cleaned without changing anything")
-    args = parser.parse_args()
+    parser.add_argument('--no-color', action='store_true',
+                        help="plain text without ANSI colors")
 
-    db_path = args.db
-    if not Path(db_path).exists():
-        print(f"Database not found: {db_path}")
+
+def run(args):
+    if not Path(args.db).exists():
+        print(f"Database not found: {args.db}")
         sys.exit(1)
+    db_path = args.db
 
     conn = sqlite3.connect(db_path)
     tables = list_bars_tables(conn)
     if args.asset is not None:
-        wanted = f'{args.asset}_bars'      # sqlite_master stores names unquoted
-        tables = [t for t in tables if t == wanted]
-        if not tables:
-            print(f"No bars table for {args.asset}")
+        # the console programs' ONE --asset rule: ONE asset (its official
+        # symbol, its display name or an unambiguous part of either)
+        symbol, _ = resolve_asset(list_assets(conn, tables), args.asset)
+        table = f'{symbol}_bars'          # sqlite_master stores names unquoted
+        if table not in tables:
+            print(f"{symbol} has no bars table")
             conn.close()
             sys.exit(1)
+        tables = [table]
 
     # scan first, report everything, then delete
     found = []      # (table, [(rowid, ts, reason)])
@@ -183,7 +279,7 @@ def main():
             row = conn.execute(
                 f'SELECT open, high, low, close FROM "{table}" WHERE rowid = ?',
                 (rowid,)).fetchone()
-            date = datetime.fromtimestamp(ts).strftime('%Y-%m-%d')
+            date = bar_datetime(ts).strftime('%Y-%m-%d')
             print(f"  {date}  open {show(row[0])}  high {show(row[1])}  "
                   f"low {show(row[2])}  close {show(row[3])}   ({reason})")
     print()
@@ -207,5 +303,14 @@ def main():
     conn.close()
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Remove garbage daily bars (non-numeric/non-positive prices, "
+                    "broken candles, isolated extreme spikes) from the pystalker database")
+    build_parser(parser)
+    run(parser.parse_args(argv))
+    return 0
+
+
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

@@ -47,25 +47,87 @@ week's data and ranks the candidates for the NEXT week:
        the pool is where the candidates come from.
 
 The recommendation for the week after the last data day (the --date
-flag runs it as of a past day: the pool week is the ISO week of the
-last bar up to that date). The database is only READ (mode=ro).
+flag runs it as of a past day: only the bars of that day or earlier are
+seen - for the 24/7 assets too, whose bar of the following day is stamped
+at the next midnight - so the pool week is the ISO week of the last bar
+up to that date). The bar timestamps are rendered in the system's local
+time on every platform (on Windows, whose calendar cannot render the
+epochs before 1970, the bar's own calendar day is derived from the epoch
+itself - the same date the other platforms show). The database is only
+READ (mode=ro).
 
 Usage:
   python console_programs/next_week_recommendation.py
   python console_programs/next_week_recommendation.py --top 8
   python console_programs/next_week_recommendation.py --min-move 7
   python console_programs/next_week_recommendation.py --date 2026-11-20
+  python console_programs/next_week_recommendation.py --asset SOXL
 """
 import argparse
 import sqlite3
 import sys
-from datetime import datetime, timedelta
+import time
+import warnings
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
-import numpy as np
+with warnings.catch_warnings():
+    # numpy's own notice about an experimental MSYS2 (MINGW-W64) build is
+    # only noise for a console tool: hidden for this one import
+    warnings.filterwarnings(
+        'ignore', category=Warning,
+        message='Numpy built with MINGW-W64 on Windows 64 bits is experimental')
+    import numpy as np
 
 DB_DEFAULT = str(Path.home() / '.pystalker' / 'pystalker.db')
+
+# ------------------------------------------------ the bar timestamps, any platform
+# The bars are stored as epoch seconds stamped at their calendar day's
+# local midnight and are rendered in the system's local time, exactly like
+# the application does. The WINDOWS calendar cannot render every epoch,
+# though: it refuses the ones before 1970 (OSError: [Errno 22] Invalid
+# argument - the assets with history since 1962 carry about 2,000 of them),
+# which Linux and macOS render without trouble. Where the platform's
+# calendar refuses an epoch, the bar's own calendar day is derived from
+# the epoch itself: the midnight nearest to the stamp (a daily bar is
+# stamped within half a day of its own midnight in every time zone) - the
+# date the capable platforms render in local time.
+EPOCH = datetime(1970, 1, 1)
+
+
+def bar_datetime(ts):
+    """The bar's local datetime - datetime.fromtimestamp, on any platform
+    (the note above)."""
+    ts = int(ts)
+    try:
+        return datetime.fromtimestamp(ts)
+    except (OSError, OverflowError, ValueError):
+        try:
+            return EPOCH + timedelta(days=(ts + 43200) // 86400)
+        except OverflowError:
+            raise ValueError(f"invalid bar timestamp: {ts}") from None
+
+
+def midnight_ts(day):
+    """The epoch of a calendar day's local midnight - the canonical stamp
+    of a daily bar, and (with one day added) the END of an as-of day - on
+    any platform (the note above). day: a datetime.date."""
+    midnight = datetime(day.year, day.month, day.day)
+    try:
+        return int(midnight.timestamp())
+    except (OSError, OverflowError, ValueError):
+        return int((midnight - EPOCH).total_seconds() + time.timezone)
+
+
+def date_arg(text):
+    """The --date type of the console programs: a clean 'invalid date'
+    message instead of a traceback."""
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid date {text!r} - expected YYYY-MM-DD")
 
 # the report's stop calibration: 2x the predicted daily volatility let
 # 85% of the 2026 winners run (the median adverse excursion was only
@@ -128,7 +190,7 @@ def load_closes(conn, symbol):
 
 
 def iso_week(ts):
-    d = datetime.fromtimestamp(int(ts)).isocalendar()
+    d = bar_datetime(ts).isocalendar()
     return (d[0], d[1])
 
 
@@ -230,6 +292,32 @@ def latest_fuel(conn, symbol, first_day, as_of=None):
     return None, None, None, None
 
 
+def resolve_asset(assets, text):
+    """The asset behind an --asset value: THE ONE RULE of the console
+    programs - its official symbol, its personalized display name, or an
+    unambiguous part of either, all case-insensitive; an EXACT symbol or
+    display name wins over the parts. Exits with a clean message when
+    nothing matches or several do (the candidates are listed). assets:
+    (symbol, display name) pairs, the symbol standing in when an asset has
+    no display name."""
+    typed = text.strip().lower()
+    matches = ([(s, n) for s, n in assets
+                if typed and typed in (s.lower(), n.lower())]
+               or [(s, n) for s, n in assets
+                   if typed and (typed in s.lower() or typed in n.lower())])
+    if not matches:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in assets[:8])
+        print(f"Asset \"{text}\" is not in the database. Stored assets: {hint}"
+              f"{' ...' if len(assets) > 8 else ''}")
+        sys.exit(1)
+    if len(matches) > 1:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in matches[:8])
+        print(f"\"{text}\" matches several assets: {hint}"
+              f"{' ...' if len(matches) > 8 else ''} - be more specific")
+        sys.exit(1)
+    return matches[0]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="the best asset for the NEXT week - the 2026 strategy "
@@ -244,7 +332,14 @@ def main(argv=None):
                              "week (default: 10)")
     parser.add_argument('--top', type=int, default=5, metavar='N',
                         help="how many candidates to list (default: 5)")
-    parser.add_argument('--date', default=None, metavar='YYYY-MM-DD',
+    parser.add_argument('--asset', default=None, metavar='NAME',
+                        help="one asset instead of the ranking (the console "
+                             "programs' one rule: the official symbol, its "
+                             "display name or an unambiguous part of "
+                             "either) - its row, its true rank in the pool "
+                             "and its trade setups, or a note when it is "
+                             "outside the pool")
+    parser.add_argument('--date', default=None, type=date_arg, metavar='YYYY-MM-DD',
                         help="run as of this past day (the pool week is the "
                              "ISO week of the last bar up to it)")
     parser.add_argument('--no-color', action='store_true',
@@ -263,8 +358,21 @@ def main(argv=None):
             print("The database has no assets yet.")
             sys.exit(1)
 
-        # the anchor: the newest bar at or before --date (or the newest)
-        cutoff = (datetime.strptime(args.date, '%Y-%m-%d').timestamp() + 86400
+        # --asset: the report narrows to this ONE asset (the console
+        # programs' one rule) - resolved now so a bad value fails
+        # before any report is printed
+        focus = None
+        if args.asset is not None:
+            focus, _ = resolve_asset(
+                [(s, get_display_name(conn, s) or s) for s in symbols],
+                args.asset)
+
+        # the anchor: the newest bar at or before --date (or the newest).
+        # The cutoff is the local midnight that ENDS the as-of day: a bar
+        # is stamped at its own day's midnight, so only the bars STAMPED
+        # BEFORE it belong to the as-of day or earlier - the 24/7 assets'
+        # bar of the following day must not leak into a past run
+        cutoff = (midnight_ts(args.date) + 86400
                   if args.date else None)
         closes = {}
         raw_ts = {}
@@ -275,15 +383,15 @@ def main(argv=None):
                 continue
             raw_ts[s] = ts
             if cutoff is not None:
-                keep = ts <= cutoff
+                keep = ts < cutoff
                 ts, c = ts[keep], c[keep]
             if len(c):
                 closes[s] = (ts, c)
                 anchor_ts = max(anchor_ts, float(ts[-1]))
         if not closes:
-            print(f"No price data{' up to ' + args.date if args.date else ''}.")
+            print(f"No price data{' up to ' + str(args.date) if args.date else ''}.")
             sys.exit(1)
-        anchor = datetime.fromtimestamp(int(anchor_ts))
+        anchor = bar_datetime(anchor_ts)
         pool_week = iso_week(anchor_ts)
         # the previous ISO week that exists in the data
         all_weeks = sorted({iso_week(t) for ts, _ in closes.values()
@@ -295,7 +403,7 @@ def main(argv=None):
         prev_week = prevs[-1]
 
         use_color = not args.no_color
-        pool_day = datetime.fromtimestamp(int(anchor_ts)).strftime('%Y-%m-%d')
+        pool_day = bar_datetime(anchor_ts).strftime('%Y-%m-%d')
 
         # the regime (Rule 4's input, honestly weak: 43% persistence)
         regime_parts, regime = [], 'mixed'
@@ -345,7 +453,7 @@ def main(argv=None):
         # journal's latest row is the call)
         next_days = sorted({int(t) for ts in raw_ts.values()
                             for t in ts if t > anchor_ts})
-        first_day = (datetime.fromtimestamp(next_days[0]).strftime('%Y-%m-%d')
+        first_day = (bar_datetime(next_days[0]).strftime('%Y-%m-%d')
                      if next_days else None)
 
         candidates = []
@@ -389,13 +497,44 @@ def main(argv=None):
             return
 
         candidates.sort(key=lambda x: (-x['total'], x['symbol']))
-        rows = candidates[:max(1, args.top)]
+
+        # --asset: the report narrows to the ONE requested asset - its
+        # row with its TRUE rank in the pool and its trade setups; or
+        # the honest note when it sits outside the pool (its own move,
+        # the threshold it missed)
+        rank = None
+        if focus is not None:
+            focus_row = next((c for c in candidates
+                              if c['symbol'] == focus), None)
+            if focus_row is None:
+                nm = get_display_name(conn, focus) or focus
+                if focus in closes:
+                    fpct, _ = weekly_move(*closes[focus], pool_week,
+                                          prev_week)
+                    why = (f"it moved {fpct:+.1f}% in the completed week, "
+                           f"below the {args.min_move:g}% threshold"
+                           if fpct is not None
+                           else "it has no bars in the completed week")
+                else:
+                    why = "it has no bars"
+                print(f"--asset {nm} ({focus}) is OUTSIDE the pool: {why}.")
+                print("(the pool is the explosion zone - lower --min-move "
+                      "to widen it)")
+                return
+            rank = candidates.index(focus_row) + 1
+            rows = [focus_row]
+        else:
+            rows = candidates[:max(1, args.top)]
 
         # the table
+        if focus is not None:
+            print(f"--asset {focus_row['name']}: rank {rank} of "
+                  f"{len(candidates)} in the pool\n")
         hdr = (f"{'RANK':<5}{'ASSET':<22}{'LAST WK':>9}  {'VEHICLE':<36}"
                f"{'FUEL (vol / p_high) [w/j]':<27}{'SCORE':>6}")
         print(hdr)
-        for i, cd in enumerate(rows, 1):
+        for idx, cd in enumerate(rows, 1):
+            i = rank if focus is not None else idx
             src_mark = ('w' if cd['fuel_src'] == 'the as-of walk'
                         else 'j') if cd['fuel_src'] else ''
             fuel = (f"{cd['pred_vol']:.1f}% / {cd['prob']:.2f} [{src_mark}]"
@@ -414,8 +553,15 @@ def main(argv=None):
         # THE recommendation
         best = rows[0]
         print()
-        print(colored(f"THE RECOMMENDATION FOR THE NEXT WEEK: {best['name']}",
-                      GREEN, use_color, bold=True))
+        if focus is not None and rank > 1:
+            print(colored(f"THE REQUESTED ASSET FOR THE NEXT WEEK: "
+                          f"{best['name']} (rank {rank} of "
+                          f"{len(candidates)} - the pool's #1 is "
+                          f"{candidates[0]['name']})", GREEN, use_color,
+                          bold=True))
+        else:
+            print(colored(f"THE RECOMMENDATION FOR THE NEXT WEEK: {best['name']}",
+                          GREEN, use_color, bold=True))
         print(f"  {best['name']} ({best['symbol']}) moved {best['pct']:+.1f}% "
               f"in the completed week - the explosion zone - and its vehicle "
               f"is a {best['vehicle']}.")

@@ -55,11 +55,19 @@ import argparse
 import importlib.util
 import sqlite3
 import sys
+import warnings
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
-import numpy as np
-import pandas as pd
+with warnings.catch_warnings():
+    # numpy's own notice about an experimental MSYS2 (MINGW-W64) build is
+    # only noise for a console tool: hidden for this one import
+    warnings.filterwarnings(
+        'ignore', category=Warning,
+        message='Numpy built with MINGW-W64 on Windows 64 bits is experimental')
+    import numpy as np
+    import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pystalker.core.supertrend import (SUPERTREND_MULTIPLIER, SUPERTREND_PERIOD,
@@ -104,11 +112,14 @@ def _load_sibling(name):
 
 
 def open_db_read_only(path):
-    """The study never writes - the database opens read-only."""
+    """The study never writes - the database opens read-only. The path is
+    quoted into the URI, so every platform's path (a Windows drive letter,
+    spaces) opens."""
     if not Path(path).exists():
         print(f"Database not found: {path}")
         sys.exit(1)
-    return sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+    return sqlite3.connect(
+        f"file:{quote(str(Path(path).resolve()))}?mode=ro", uri=True)
 
 
 def build_parser(parser):
@@ -116,9 +127,9 @@ def build_parser(parser):
     parser.add_argument('--db', default=DB_DEFAULT,
                         help=f"path to the database (default: {DB_DEFAULT})")
     parser.add_argument('--asset', default=None,
-                        help="study a single asset instead of all (the "
-                             "official symbol, its display name or an "
-                             "unambiguous part of either)")
+                        help="study a single asset instead of all - its official "
+                             "symbol, its personalized display name, or an "
+                             "unambiguous part of either (an exact match wins)")
     parser.add_argument('--period', type=int, default=SUPERTREND_PERIOD,
                         help=f"the supertrend's ATR period "
                              f"(default: {SUPERTREND_PERIOD})")
@@ -136,6 +147,15 @@ def build_parser(parser):
                              "scikit-learn's HistGradientBoosting)")
     parser.add_argument('--no-color', action='store_true',
                         help="plain text without ANSI colors")
+
+
+def day_of_week(index):
+    """The weekday number of each day (Monday=0): pandas' current spelling
+    (day_of_week), the old alias for the pandas versions without it."""
+    try:
+        return index.day_of_week
+    except AttributeError:
+        return index.dayofweek
 
 
 def build_base_features(df):
@@ -183,7 +203,7 @@ def build_base_features(df):
     f['vol_ratio'] = f['vol10'] / (ret.abs().rolling(50).mean() * 100.0 + EPS)
     # the volume z-score and the day of the week
     f['volume_z'] = (v - v.rolling(20).mean()) / (v.rolling(20).std() + EPS)
-    f['dow'] = df.index.dayofweek
+    f['dow'] = day_of_week(df.index)
     return f.astype(float)
 
 

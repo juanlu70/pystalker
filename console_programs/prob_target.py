@@ -9,26 +9,122 @@ in both LONG and SHORT directions, using three models:
   2. Lognormal          - lognormal with recent volatility
   3. GradientBoosting   - sklearn GradientBoostingClassifier
 
+The flags follow the console programs' conventions: --asset (ONE rule in
+every console program: the official symbol, its personalized display name,
+or an unambiguous part of either - an exact match wins), --date (a validated
+YYYY-MM-DD: only the bars up to it), --min-bars (the volatility programs'
+flag - skip the assets with fewer stored bars, default 100) and --no-color
+(this tool prints no colors - the flag exists for uniformity with the
+other console programs).
+
+The bar dates are the application's on every platform: the calendar day
+rendered in the system's local time (on Windows, whose calendar cannot
+render the epochs before 1970, a bar's calendar day is derived from the
+epoch itself).
+
 Usage:
-  python prob_target.py
-  python prob_target.py --symbol BTC-USD
-  python prob_target.py --target-pct 20 --stop-pct 5 --horizon 20
-  python prob_target.py --symbol BTC-USD --date 2026-06-25
+   python console_programs/prob_target.py
+   python console_programs/prob_target.py --asset BTC-USD
+   python console_programs/prob_target.py --target-pct 20 --stop-pct 5 --horizon 20
+   python console_programs/prob_target.py --asset BTC-USD --date 2026-06-25
 """
 import argparse
 import sqlite3
 import sys
+import warnings
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
-from scipy import stats
-from sklearn.ensemble import GradientBoostingClassifier
-from sklearn.preprocessing import StandardScaler
-
+with warnings.catch_warnings():
+    # numpy's own notice about an experimental MSYS2 (MINGW-W64) build is
+    # only noise for a console tool: hidden for this one import
+    warnings.filterwarnings(
+        'ignore', category=Warning,
+        message='Numpy built with MINGW-W64 on Windows 64 bits is experimental')
+    import numpy as np
+    import pandas as pd
+    from scipy import stats
+    from sklearn.ensemble import GradientBoostingClassifier
+    from sklearn.preprocessing import StandardScaler
 
 DB_DEFAULT = str(Path.home() / '.pystalker' / 'pystalker.db')
-MIN_BARS = 100
+MIN_BARS_DEFAULT = 100
+
+# ------------------------------------------------ the bar timestamps, any platform
+# The bars are stored as epoch seconds stamped at their calendar day's
+# local midnight and are rendered in the system's local time, exactly like
+# the application does. The WINDOWS calendar cannot render every epoch,
+# though: it refuses the ones before 1970 (OSError: [Errno 22] Invalid
+# argument - the assets with history since 1962 carry about 2,000 of them),
+# which Linux and macOS render without trouble. Where the platform's
+# calendar refuses an epoch, the bar's own calendar day is derived from
+# the epoch itself: the midnight nearest to the stamp (a daily bar is
+# stamped within half a day of its own midnight in every time zone) - the
+# date the capable platforms render in local time.
+EPOCH = datetime(1970, 1, 1)
+
+
+def bar_datetime(ts):
+    """The bar's local datetime - datetime.fromtimestamp, on any platform
+    (the note above)."""
+    ts = int(ts)
+    try:
+        return datetime.fromtimestamp(ts)
+    except (OSError, OverflowError, ValueError):
+        try:
+            return EPOCH + timedelta(days=(ts + 43200) // 86400)
+        except OverflowError:
+            raise ValueError(f"invalid bar timestamp: {ts}") from None
+
+
+def date_arg(text):
+    """The --date type of the console programs: a clean 'invalid date'
+    message instead of a traceback."""
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid date {text!r} - expected YYYY-MM-DD")
+
+
+def resolve_asset(assets, text):
+    """The asset behind an --asset value: THE ONE RULE of the console
+    programs - its official symbol, its personalized display name, or an
+    unambiguous part of either, all case-insensitive; an EXACT symbol or
+    display name wins over the parts. Exits with a clean message when
+    nothing matches or several do (the candidates are listed). assets:
+    (symbol, display name) pairs, the symbol standing in when an asset has
+    no display name."""
+    typed = text.strip().lower()
+    matches = ([(s, n) for s, n in assets
+                if typed and typed in (s.lower(), n.lower())]
+               or [(s, n) for s, n in assets
+                   if typed and (typed in s.lower() or typed in n.lower())])
+    if not matches:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in assets[:8])
+        print(f"Asset \"{text}\" is not in the database. Stored assets: {hint}"
+              f"{' ...' if len(assets) > 8 else ''}")
+        sys.exit(1)
+    if len(matches) > 1:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in matches[:8])
+        print(f"\"{text}\" matches several assets: {hint}"
+              f"{' ...' if len(matches) > 8 else ''} - be more specific")
+        sys.exit(1)
+    return matches[0]
+
+
+def write_utf8():
+    """The tables use non-ASCII characters (the box-drawing lines, the em
+    dash). On a console or a pipe with a legacy encoding (Windows cp1252,
+    the plain C locale) they would stop the program with a
+    UnicodeEncodeError - the output is written as UTF-8 instead, so the
+    text can always be printed (what a stream cannot encode is replaced,
+    never an error)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError):
+            pass        # a stream that cannot be reconfigured
 
 
 def get_symbols(db_path):
@@ -38,6 +134,21 @@ def get_symbols(db_path):
     syms = [r[0] for r in cur.fetchall()]
     conn.close()
     return syms
+
+
+def display_name(db_path, symbol):
+    """The personalized display name of a symbol, None when it has none
+    (read straight from its settings table - this program is standalone)."""
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            f'SELECT value FROM "{symbol}_settings" WHERE key = ?',
+            ('display_name',)).fetchone()
+        return row[0] if row and row[0] else None
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
 
 
 def load_bars(db_path, symbol):
@@ -52,7 +163,11 @@ def load_bars(db_path, symbol):
     conn.close()
     if df.empty:
         return df
-    df['date'] = pd.to_datetime(df['timestamp'], unit='s')
+    # the bar's calendar day in the system's local time - the application's
+    # date of the bar, on any platform (a plain UTC rendering would show
+    # every local-midnight stamp one day early)
+    df['date'] = pd.to_datetime(
+        [bar_datetime(t) if pd.notna(t) else None for t in df['timestamp']])
     df = df.set_index('date')
     return df
 
@@ -130,43 +245,59 @@ def prob_gb(df, tgt_down, tgt_up, horizon):
     return _fit_one(ydn), _fit_one(yup)
 
 
-def main():
-    ap = argparse.ArgumentParser(
-        description='Risk/reward probability: 20%% target vs 5%% stop for all assets.'
-    )
-    ap.add_argument('--symbol', '-s', default=None,
-                    help='Restrict to a single asset (default: all)')
-    ap.add_argument('--target-pct', '-t', type=float, default=20,
-                    help='Target %% from entry (default: 20)')
-    ap.add_argument('--stop-pct', type=float, default=5,
-                    help='Stop %% from entry (default: 5)')
-    ap.add_argument('--horizon', '-H', type=int, default=10,
-                    help='Trading-day horizon (default: 10)')
-    ap.add_argument('--db', default=DB_DEFAULT,
-                    help=f'Database path (default: {DB_DEFAULT})')
-    ap.add_argument('--date', '-d', default=None,
-                    help='Reference date YYYY-MM-DD (default: last bar)')
-    args = ap.parse_args()
+def build_parser(parser):
+    """This tool's flags (the console programs' conventions)."""
+    parser.add_argument('--db', default=DB_DEFAULT,
+                        help=f"path to the database (default: {DB_DEFAULT})")
+    parser.add_argument('--asset', default=None,
+                        help='compute a single asset instead of all - its official '
+                             'symbol, its personalized display name, or an '
+                             'unambiguous part of either (an exact match wins)')
+    parser.add_argument('--target-pct', type=float, default=20,
+                        help='Target %% from entry (default: 20)')
+    parser.add_argument('--stop-pct', type=float, default=5,
+                        help='Stop %% from entry (default: 5)')
+    parser.add_argument('--horizon', type=int, default=10,
+                        help='Trading-day horizon (default: 10)')
+    parser.add_argument('--date', default=None, type=date_arg, metavar='YYYY-MM-DD',
+                        help='Reference date - only the bars up to it '
+                             '(default: the last bar)')
+    parser.add_argument('--min-bars', type=int, default=MIN_BARS_DEFAULT,
+                        help=f"skip assets with fewer stored bars "
+                             f"(default: {MIN_BARS_DEFAULT})")
+    parser.add_argument('--no-color', action='store_true',
+                        help="plain text without ANSI colors")
+
+
+def run(args):
+    if not Path(args.db).exists():
+        print(f"Database not found: {args.db}")
+        sys.exit(1)
+    write_utf8()
 
     db = Path(args.db)
-    if not db.exists():
-        print(f"Database not found: {db}", file=sys.stderr)
-        sys.exit(1)
-
     tgt_pct = args.target_pct
     stop_pct = args.stop_pct
 
-    symbols = [args.symbol] if args.symbol else get_symbols(str(db))
+    if args.asset is not None:
+        # the console programs' ONE --asset rule: ONE asset (its official
+        # symbol, its display name or an unambiguous part of either)
+        syms = get_symbols(str(db))
+        symbols = [resolve_asset(
+            [(s, display_name(str(db), s) or s) for s in syms],
+            args.asset)[0]]
+    else:
+        symbols = get_symbols(str(db))
     results = []
 
     for i, sym in enumerate(symbols):
         df = load_bars(str(db), sym)
-        if df.empty or len(df) < MIN_BARS:
+        if df.empty or len(df) < args.min_bars:
             continue
 
         if args.date:
             df = df.loc[:pd.Timestamp(args.date)]
-            if df.empty or len(df) < MIN_BARS:
+            if df.empty or len(df) < args.min_bars:
                 continue
 
         c = df['close'].iloc[-1]
@@ -261,5 +392,14 @@ def main():
     print()
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description='Risk/reward probability: 20%% target vs 5%% stop for all assets.'
+    )
+    build_parser(parser)
+    run(parser.parse_args(argv))
+    return 0
+
+
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
