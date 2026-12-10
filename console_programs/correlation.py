@@ -68,6 +68,11 @@ either: its cells show '-' too.
 
 The database is only READ (the connection opens it read-only).
 
+--asset keeps ONE asset's row: the console programs' one rule - the
+official symbol, its personalized display name, or an unambiguous part of
+either, case-insensitive (an exact match wins; several matches are
+refused with the candidates listed). Without it every asset is compared.
+
 Usage:
   python console_programs/correlation.py
   python console_programs/correlation.py --sort-by NQ=F
@@ -81,11 +86,18 @@ Usage:
 import argparse
 import sqlite3
 import sys
-from datetime import datetime
+import warnings
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
-import numpy as np
+with warnings.catch_warnings():
+    # numpy's own notice about an experimental MSYS2 (MINGW-W64) build is
+    # only noise for a console tool: hidden for this one import
+    warnings.filterwarnings(
+        'ignore', category=Warning,
+        message='Numpy built with MINGW-W64 on Windows 64 bits is experimental')
+    import numpy as np
 
 DB_DEFAULT = str(Path.home() / '.pystalker' / 'pystalker.db')
 
@@ -107,6 +119,59 @@ def colored(text, color, enabled=True):
     if not enabled or color is None:
         return text
     return f"{color}{text}{RESET}"
+
+
+# ------------------------------------------------ the bar timestamps, any platform
+# The bars are stored as epoch seconds stamped at their calendar day's
+# local midnight and are rendered in the system's local time, exactly like
+# the application does. The WINDOWS calendar cannot render every epoch,
+# though: it refuses the ones before 1970 (OSError: [Errno 22] Invalid
+# argument - the assets with history since 1962 carry about 2,000 of them),
+# which Linux and macOS render without trouble. Where the platform's
+# calendar refuses an epoch, the bar's own calendar day is derived from
+# the epoch itself: the midnight nearest to the stamp (a daily bar is
+# stamped within half a day of its own midnight in every time zone) - the
+# date the capable platforms render in local time.
+EPOCH = datetime(1970, 1, 1)
+
+
+def bar_datetime(ts):
+    """The bar's local datetime - datetime.fromtimestamp, on any platform
+    (the note above)."""
+    ts = int(ts)
+    try:
+        return datetime.fromtimestamp(ts)
+    except (OSError, OverflowError, ValueError):
+        try:
+            return EPOCH + timedelta(days=(ts + 43200) // 86400)
+        except OverflowError:
+            raise ValueError(f"invalid bar timestamp: {ts}") from None
+
+
+def resolve_asset(assets, text):
+    """The asset behind an --asset value: THE ONE RULE of the console
+    programs - its official symbol, its personalized display name, or an
+    unambiguous part of either, all case-insensitive; an EXACT symbol or
+    display name wins over the parts. Exits with a clean message when
+    nothing matches or several do (the candidates are listed). assets:
+    (symbol, display name) pairs, the symbol standing in when an asset has
+    no display name."""
+    typed = text.strip().lower()
+    matches = ([(s, n) for s, n in assets
+                if typed and typed in (s.lower(), n.lower())]
+               or [(s, n) for s, n in assets
+                   if typed and (typed in s.lower() or typed in n.lower())])
+    if not matches:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in assets[:8])
+        print(f"Asset \"{text}\" is not in the database. Stored assets: {hint}"
+              f"{' ...' if len(assets) > 8 else ''}")
+        sys.exit(1)
+    if len(matches) > 1:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in matches[:8])
+        print(f"\"{text}\" matches several assets: {hint}"
+              f"{' ...' if len(matches) > 8 else ''} - be more specific")
+        sys.exit(1)
+    return matches[0]
 
 
 def get_display_name(conn, symbol):
@@ -336,12 +401,23 @@ def run(args):
         # --original-asset (the indexes count as compared assets then)
         excluded = ({index_data[0]['symbol']} if args.original_asset
                     else set(INDEX_SYMBOLS))
-        assets = [s for s in symbols if s not in excluded]
         if args.asset:
-            text = args.asset.strip().lower()
-            assets = [s for s in assets
-                      if text in s.lower()
-                      or text in (get_display_name(conn, s) or '').lower()]
+            # the console programs' ONE --asset rule: ONE asset (its
+            # official symbol, its display name or an unambiguous part of
+            # either); the reference itself (with --original-asset) and the
+            # market indexes (the default) are never compared
+            sym, _ = resolve_asset(
+                [(s, get_display_name(conn, s) or s) for s in symbols],
+                args.asset)
+            if sym in excluded:
+                never = ("the reference asset itself is never compared"
+                         if args.original_asset else
+                         "the market indexes themselves are never compared")
+                print(f"No asset matches \"{args.asset}\" ({never})")
+                sys.exit(0)
+            assets = [sym]
+        else:
+            assets = [s for s in symbols if s not in excluded]
 
         # each asset against every index, on both bases; the newest bar
         # among everything loaded is the data date of the titles
@@ -365,12 +441,6 @@ def run(args):
         for idx in index_data:
             newest = max(newest, max(idx['closes']))
 
-        if args.asset and not rows and not skipped:
-            never = ("the reference asset itself is never compared"
-                     if args.original_asset else
-                     "the market indexes themselves are never compared")
-            print(f"No asset matches \"{args.asset}\" ({never})")
-            sys.exit(0)
         if not rows:
             print("No assets with price data in the database")
             if omitted:
@@ -382,7 +452,7 @@ def run(args):
                     print(f"  {s}")
             sys.exit(0)
 
-        day = (datetime.fromtimestamp(newest).strftime('%Y-%m-%d')
+        day = (bar_datetime(newest).strftime('%Y-%m-%d')
                if newest else datetime.now().strftime('%Y-%m-%d'))
         use_color = not args.no_color
         driver = args.sort_by
@@ -480,8 +550,9 @@ def main(argv=None):
                              f"a correlation (default: {MIN_SHARED_DEFAULT}; "
                              "below that the cell shows '-')")
     parser.add_argument('--asset', default=None,
-                        help="keep only this asset (a substring of its stored "
-                             "symbol or personalized name)")
+                        help="compare only this asset - its official symbol, "
+                             "its personalized display name, or an unambiguous "
+                             "part of either (an exact match wins)")
     parser.add_argument('--no-color', action='store_true',
                         help="plain text without ANSI colors")
     args = parser.parse_args(argv)

@@ -87,6 +87,10 @@ Operations - not the official tickers; an asset without a display name
 falls back to its official symbol. The models always fetch and train by
 the official symbol underneath.
 
+THE CONSOLE PROGRAMS' COMMON FLAGS: --db, --asset (ONE rule in every
+console program: the official symbol, its personalized display name, or
+an unambiguous part of either - an exact match wins) and --no-color.
+
 Usage:
   python console_programs/volatility_prediction.py
   python console_programs/volatility_prediction.py --asset ES=F
@@ -100,14 +104,21 @@ Usage:
   python console_programs/volatility_prediction.py --model sklearn --no-color
 """
 import argparse
-import datetime
 import sqlite3
 import sys
+import warnings
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
-import numpy as np
-import pandas as pd
+with warnings.catch_warnings():
+    # numpy's own notice about an experimental MSYS2 (MINGW-W64) build is
+    # only noise for a console tool: hidden for this one import
+    warnings.filterwarnings(
+        'ignore', category=Warning,
+        message='Numpy built with MINGW-W64 on Windows 64 bits is experimental')
+    import numpy as np
+    import pandas as pd
 
 DB_DEFAULT = str(Path.home() / '.pystalker' / 'pystalker.db')
 SEED = 42
@@ -115,6 +126,32 @@ EPS = 1e-12
 MIN_TRAIN_ROWS = 40           # fewer usable training rows than this -> no model
 WARMUP_BARS = 101             # the longest feature look-back (100) + one shift
 MIN_BARS_DEFAULT = 250        # ~150 usable rows after the warm-up at the minimum
+
+# ------------------------------------------------ the bar timestamps, any platform
+# The bars are stored as epoch seconds stamped at their calendar day's
+# local midnight and are rendered in the system's local time, exactly like
+# the application does. The WINDOWS calendar cannot render every epoch,
+# though: it refuses the ones before 1970 (OSError: [Errno 22] Invalid
+# argument - the assets with history since 1962 carry about 2,000 of them),
+# which Linux and macOS render without trouble. Where the platform's
+# calendar refuses an epoch, the bar's own calendar day is derived from
+# the epoch itself: the midnight nearest to the stamp (a daily bar is
+# stamped within half a day of its own midnight in every time zone) - the
+# date the capable platforms render in local time.
+EPOCH = datetime(1970, 1, 1)
+
+
+def bar_datetime(ts):
+    """The bar's local datetime - datetime.fromtimestamp, on any platform
+    (the note above)."""
+    ts = int(ts)
+    try:
+        return datetime.fromtimestamp(ts)
+    except (OSError, OverflowError, ValueError):
+        try:
+            return EPOCH + timedelta(days=(ts + 43200) // 86400)
+        except OverflowError:
+            raise ValueError(f"invalid bar timestamp: {ts}") from None
 
 GREEN = '\033[32m'
 RED = '\033[31m'
@@ -146,7 +183,9 @@ def prob_color(prob, enabled):
 # --------------------------------------------------------------- database
 
 def open_db_read_only(path):
-    """Connect READ-ONLY: the database is never touched, not even by accident."""
+    """Connect READ-ONLY: the database is never touched, not even by accident.
+    The path is quoted into the URI, so every platform's path (a Windows
+    drive letter, spaces) opens."""
     return sqlite3.connect('file:' + quote(str(Path(path).resolve()), safe='/')
                            + '?mode=ro', uri=True)
 
@@ -176,25 +215,30 @@ def load_symbols(conn):
     return assets
 
 
-def resolve_asset(assets, pattern):
-    """The single (symbol, display name) behind an --asset pattern: the
-    official symbol, the exact display name, or an unambiguous part of
-    either. Exits with a clean error when nothing or several match - the
-    predictor and the accuracy walker share this so they never drift."""
-    matches = [(s, n) for s, n in assets if pattern in (s, n)]
+def resolve_asset(assets, text):
+    """The asset behind an --asset value: THE ONE RULE of the console
+    programs - its official symbol, its personalized display name, or an
+    unambiguous part of either, all case-insensitive; an EXACT symbol or
+    display name wins over the parts. Exits with a clean message when
+    nothing matches or several do (the candidates are listed). assets:
+    (symbol, display name) pairs, the symbol standing in when an asset has
+    no display name - the predictor and the accuracy walker share this so
+    they never drift."""
+    typed = text.strip().lower()
+    matches = ([(s, n) for s, n in assets
+                if typed and typed in (s.lower(), n.lower())]
+               or [(s, n) for s, n in assets
+                   if typed and (typed in s.lower() or typed in n.lower())])
     if not matches:
-        low = pattern.lower()
-        matches = [(s, n) for s, n in assets
-                   if low in n.lower() or low in s.lower()]
-    if not matches:
-        hint = ', '.join(n for _, n in assets[:8])
-        sys.exit(f"Asset \"{pattern}\" is not in the database. "
-                 f"Stored assets: {hint}"
-                 f"{' ...' if len(assets) > 8 else ''}")
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in assets[:8])
+        print(f"Asset \"{text}\" is not in the database. Stored assets: {hint}"
+              f"{' ...' if len(assets) > 8 else ''}")
+        sys.exit(1)
     if len(matches) > 1:
-        hint = ', '.join(n for _, n in matches[:8])
-        sys.exit(f"\"{pattern}\" matches several assets: {hint} - "
-                 f"be more specific")
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in matches[:8])
+        print(f"\"{text}\" matches several assets: {hint}"
+              f"{' ...' if len(matches) > 8 else ''} - be more specific")
+        sys.exit(1)
     return matches[0]
 
 
@@ -218,8 +262,9 @@ def load_bars(conn, symbol):
     # stamps onto the same local day around DST transitions), normalized to
     # the calendar day; some sources stamp their daily bars at different UTC
     # hours, so ONE BAR PER DAY is kept - the last stamp of the day wins
+    # (bar_datetime: the same rendering on every platform)
     df['Date'] = pd.to_datetime(
-        [datetime.datetime.fromtimestamp(int(t)) for t in df['ts']]).normalize()
+        [bar_datetime(int(t)) for t in df['ts']]).normalize()
     df = df.sort_values('ts')
     df = df.drop_duplicates(subset='Date', keep='last')
     df = df.set_index('Date').sort_index()
@@ -232,6 +277,15 @@ def load_bars(conn, symbol):
 
 
 # --------------------------------------------------------------- features
+
+def day_of_week(index):
+    """The weekday number of each day (Monday=0): pandas' current spelling
+    (day_of_week), the old alias for the pandas versions without it."""
+    try:
+        return index.day_of_week
+    except AttributeError:
+        return index.dayofweek
+
 
 def build_dataset(df):
     """One row per day t: backward-looking features + the target (day t+1's
@@ -287,7 +341,7 @@ def build_dataset(df):
     v_mean, v_std = v.rolling(20).mean(), v.rolling(20).std()
     f['volume_z'] = (v - v_mean) / (v_std + EPS)
     f['volume_ratio'] = v / (v_mean + EPS)
-    f['dow'] = df.index.dayofweek
+    f['dow'] = day_of_week(df.index)
     f = f.astype(float)                          # uniform float64 features
 
     y = (c.shift(-1) / c - 1.0).abs() * 100       # day t+1's percent volatility
@@ -619,7 +673,7 @@ def store_predictions(db_path, new_rows, model, half_life=None):
             'half_life REAL, '
             'PRIMARY KEY (symbol, predicted_date))')
         _ensure_column(conn, 'volatility_predictions', 'half_life', 'REAL')
-        made_at = datetime.datetime.now().isoformat(timespec='seconds')
+        made_at = datetime.now().isoformat(timespec='seconds')
         conn.executemany(
             'INSERT OR REPLACE INTO volatility_predictions '
             '(symbol, predicted_date, made_at, predicted_vol, prob_high, '
@@ -1028,7 +1082,8 @@ def run_results(conn, assets, args, use_color):
 
 def run(args):
     if not Path(args.db).exists():
-        sys.exit(f"Database not found: {args.db}")
+        print(f"Database not found: {args.db}")
+        sys.exit(1)
     use_color = not args.no_color
     training_mode = not args.weekly and not args.results
     if training_mode:
@@ -1243,8 +1298,10 @@ def run(args):
 # --------------------------------------------------------------- CLI
 
 def date_arg(text):
+    """The --final-date / --date type of the console programs: a clean
+    'invalid date' message instead of a traceback."""
     try:
-        return datetime.date.fromisoformat(text)
+        return date.fromisoformat(text)
     except ValueError:
         raise argparse.ArgumentTypeError(
             f"invalid date {text!r} - expected YYYY-MM-DD")
@@ -1265,13 +1322,11 @@ def build_parser(parser):
     """This tool's flags (the standalone program; pystalker_cli.py could wire
     it in the same way if it ever joins the unified CLI)."""
     parser.add_argument('--db', default=DB_DEFAULT,
-                        help=f"path to the database (default: {DB_DEFAULT}); only "
-                             f"ever read, except the journal appends of the "
-                             f"default mode (the volatility_predictions table)")
+                        help=f"path to the database (default: {DB_DEFAULT})")
     parser.add_argument('--asset', default=None,
-                        help="predict only this asset - its official symbol (e.g. "
-                             "ES=F), its personalized display name, or an "
-                             "unambiguous part of either; prints the verbose "
+                        help="predict only this asset - its official symbol, its "
+                             "personalized display name, or an unambiguous part of "
+                             "either (an exact match wins); prints the verbose "
                              "single-asset report")
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--final-date', type=date_arg, default=None, metavar='YYYY-MM-DD',

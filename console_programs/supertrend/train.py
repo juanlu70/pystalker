@@ -25,10 +25,17 @@ Usage:
 """
 import argparse
 import sys
+import warnings
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
+with warnings.catch_warnings():
+    # numpy's own notice about an experimental MSYS2 (MINGW-W64) build is
+    # only noise for a console tool: hidden for this one import
+    warnings.filterwarnings(
+        'ignore', category=Warning,
+        message='Numpy built with MINGW-W64 on Windows 64 bits is experimental')
+    import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))            # the suite's own core.py
@@ -41,7 +48,9 @@ def build_parser(parser):
     parser.add_argument('--db', default=DB_DEFAULT,
                         help=f"path to the database (default: {DB_DEFAULT})")
     parser.add_argument('--asset', default=None,
-                        help="train a single asset instead of all")
+                        help="train a single asset instead of all - its official "
+                             "symbol, its personalized display name, or an "
+                             "unambiguous part of either (an exact match wins)")
     parser.add_argument('--config', default=None,
                         help="the trade definition's YAML "
                              f"(default: {core.DEFAULT_CONFIG})")

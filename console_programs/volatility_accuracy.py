@@ -63,10 +63,17 @@ import argparse
 import datetime
 import sqlite3
 import sys
+import warnings
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
+with warnings.catch_warnings():
+    # numpy's own notice about an experimental MSYS2 (MINGW-W64) build is
+    # only noise for a console tool: hidden for this one import
+    warnings.filterwarnings(
+        'ignore', category=Warning,
+        message='Numpy built with MINGW-W64 on Windows 64 bits is experimental')
+    import numpy as np
+    import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import volatility_prediction as vp
@@ -554,7 +561,8 @@ def list_days(conn, assets, args, use_color):
 
 def run(args):
     if not Path(args.db).exists():
-        sys.exit(f"Database not found: {args.db}")
+        print(f"Database not found: {args.db}")
+        sys.exit(1)
     browsing = args.weeks or args.days
     if not browsing:
         vp.check_model_available(args.model)
@@ -651,13 +659,11 @@ def run(args):
 def build_parser(parser):
     """This tool's flags (the standalone program)."""
     parser.add_argument('--db', default=vp.DB_DEFAULT,
-                        help=f"path to the database (default: {vp.DB_DEFAULT}); "
-                             f"read-only except the volatility_accuracy results "
-                             f"table")
+                        help=f"path to the database (default: {vp.DB_DEFAULT})")
     parser.add_argument('--asset', default=None,
-                        help="walk only this asset - its official symbol (e.g. "
-                             "ES=F), its personalized display name, or an "
-                             "unambiguous part of either; prints the verbose walk")
+                        help="walk only this asset - its official symbol, its "
+                             "personalized display name, or an unambiguous part of "
+                             "either (an exact match wins); prints the verbose walk")
     parser.add_argument('--model', choices=sorted(vp.MODEL_FACTORIES),
                         default='lightgbm',
                         help="the ML algorithm to swap in (default: lightgbm)")

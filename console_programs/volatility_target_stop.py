@@ -73,7 +73,18 @@ account: the leveraged vehicles need tiny positions because their
 sigma is huge). --stop shows only the stop section, --target only
 the target section; no flag shows both, and both flags show both.
 
-The database is only READ (mode=ro).
+The database is only READ (mode=ro). The bar timestamps are rendered in
+the system's local time on every platform (on Windows, whose calendar
+cannot render the epochs before 1970, the bar's own calendar day is
+derived from the epoch itself - the same date the other platforms show);
+with --date only the bars of that day or earlier are seen (a bar is
+stamped at its own day's midnight, so the 24/7 assets' bar of the
+following day does not leak into a past check).
+
+The console programs' common flags: --db, --asset (ONE rule in every
+console program: the official symbol, its personalized display name, or
+an unambiguous part of either - an exact match wins), --date (a validated
+YYYY-MM-DD) and --no-color.
 
 Usage:
   python console_programs/volatility_target_stop.py --asset AAPL
@@ -86,11 +97,19 @@ Usage:
 import argparse
 import sqlite3
 import sys
-from datetime import datetime
+import time
+import warnings
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
-import numpy as np
+with warnings.catch_warnings():
+    # numpy's own notice about an experimental MSYS2 (MINGW-W64) build is
+    # only noise for a console tool: hidden for this one import
+    warnings.filterwarnings(
+        'ignore', category=Warning,
+        message='Numpy built with MINGW-W64 on Windows 64 bits is experimental')
+    import numpy as np
 
 DB_DEFAULT = str(Path.home() / '.pystalker' / 'pystalker.db')
 
@@ -177,17 +196,78 @@ def load_closes(conn, symbol):
             np.array([float(r[1]) for r in rows]))
 
 
-def resolve_asset(conn, text, symbols):
-    """The official symbols matching the typed text (a substring of the
-    stored symbol or the display name - the operations convention; an
-    EXACT symbol match wins over the substrings, so SKDD is SKDD and
-    not also SKDDUSDT)."""
-    t = text.strip().lower()
-    exact = [s for s in symbols if s.lower() == t]
-    if exact:
-        return exact
-    return [s for s in symbols
-            if t in s.lower() or t in (get_display_name(conn, s) or '').lower()]
+# ------------------------------------------------ the bar timestamps, any platform
+# The bars are stored as epoch seconds stamped at their calendar day's
+# local midnight and are rendered in the system's local time, exactly like
+# the application does. The WINDOWS calendar cannot render every epoch,
+# though: it refuses the ones before 1970 (OSError: [Errno 22] Invalid
+# argument - the assets with history since 1962 carry about 2,000 of them),
+# which Linux and macOS render without trouble. Where the platform's
+# calendar refuses an epoch, the bar's own calendar day is derived from
+# the epoch itself: the midnight nearest to the stamp (a daily bar is
+# stamped within half a day of its own midnight in every time zone) - the
+# date the capable platforms render in local time.
+EPOCH = datetime(1970, 1, 1)
+
+
+def bar_datetime(ts):
+    """The bar's local datetime - datetime.fromtimestamp, on any platform
+    (the note above)."""
+    ts = int(ts)
+    try:
+        return datetime.fromtimestamp(ts)
+    except (OSError, OverflowError, ValueError):
+        try:
+            return EPOCH + timedelta(days=(ts + 43200) // 86400)
+        except OverflowError:
+            raise ValueError(f"invalid bar timestamp: {ts}") from None
+
+
+def midnight_ts(day):
+    """The epoch of a calendar day's local midnight - the canonical stamp
+    of a daily bar, and (with one day added) the END of an as-of day - on
+    any platform (the note above). day: a datetime.date."""
+    midnight = datetime(day.year, day.month, day.day)
+    try:
+        return int(midnight.timestamp())
+    except (OSError, OverflowError, ValueError):
+        return int((midnight - EPOCH).total_seconds() + time.timezone)
+
+
+def date_arg(text):
+    """The --date type of the console programs: a clean 'invalid date'
+    message instead of a traceback."""
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid date {text!r} - expected YYYY-MM-DD")
+
+
+def resolve_asset(assets, text):
+    """The asset behind an --asset value: THE ONE RULE of the console
+    programs - its official symbol, its personalized display name, or an
+    unambiguous part of either, all case-insensitive; an EXACT symbol or
+    display name wins over the parts (so SKDD is SKDD, not also
+    SKDDUSDT). Exits with a clean message when nothing matches or several
+    do (the candidates are listed). assets: (symbol, display name) pairs,
+    the symbol standing in when an asset has no display name."""
+    typed = text.strip().lower()
+    matches = ([(s, n) for s, n in assets
+                if typed and typed in (s.lower(), n.lower())]
+               or [(s, n) for s, n in assets
+                   if typed and (typed in s.lower() or typed in n.lower())])
+    if not matches:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in assets[:8])
+        print(f"Asset \"{text}\" is not in the database. Stored assets: {hint}"
+              f"{' ...' if len(assets) > 8 else ''}")
+        sys.exit(1)
+    if len(matches) > 1:
+        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in matches[:8])
+        print(f"\"{text}\" matches several assets: {hint}"
+              f"{' ...' if len(matches) > 8 else ''} - be more specific")
+        sys.exit(1)
+    return matches[0]
 
 
 def predicted_vol(conn, symbol, raw_ts, anchor_ts, as_of=None):
@@ -200,7 +280,7 @@ def predicted_vol(conn, symbol, raw_ts, anchor_ts, as_of=None):
     before it is the freshest legal call - no future leaking into a
     past check)."""
     nxt = raw_ts[raw_ts > anchor_ts]
-    first_day = (datetime.fromtimestamp(int(nxt[0])).strftime('%Y-%m-%d')
+    first_day = (bar_datetime(nxt[0]).strftime('%Y-%m-%d')
                  if len(nxt) else None)
     if first_day:
         row = conn.execute(
@@ -237,8 +317,9 @@ def main(argv=None):
     parser.add_argument('--db', default=DB_DEFAULT,
                         help=f"path to the database (default: {DB_DEFAULT})")
     parser.add_argument('--asset', required=True, metavar='NAME',
-                        help="the asset (the official symbol or a substring "
-                             "of it or its display name)")
+                        help="the asset - its official symbol, its personalized "
+                             "display name, or an unambiguous part of either "
+                             "(an exact match wins)")
     parser.add_argument('--direction', choices=('long', 'short'),
                         default='long',
                         help="the side you would trade (default: long)")
@@ -258,9 +339,10 @@ def main(argv=None):
     parser.add_argument('--risk', type=float, default=1.0, metavar='PCT',
                         help="the account risk percent for the position "
                              "size line (default: 1)")
-    parser.add_argument('--date', default=None, metavar='YYYY-MM-DD',
-                        help="as of this past day (the walk's honest "
-                             "prediction for the next day)")
+    parser.add_argument('--date', default=None, type=date_arg, metavar='YYYY-MM-DD',
+                        help="as of this past day (only the bars of that day or "
+                             "earlier are seen; the walk's honest prediction for "
+                             "the next day)")
     parser.add_argument('--stop', action='store_true',
                         help="show only the stop section (default: both the "
                              "target and the stop)")
@@ -278,26 +360,22 @@ def main(argv=None):
     try:
         symbols = [r[0] for r in conn.execute(
             'SELECT symbol FROM symbols ORDER BY symbol').fetchall()]
-        matches = resolve_asset(conn, args.asset, symbols)
-        if not matches:
-            print(f"No asset matches \"{args.asset}\".")
-            sys.exit(1)
-        if len(matches) > 1:
-            print(f"\"{args.asset}\" is ambiguous - it matches:")
-            for s in matches:
-                print(f"  {s} ({get_display_name(conn, s) or s})")
-            sys.exit(1)
-        symbol = matches[0]
+        symbol, _ = resolve_asset(
+            [(s, get_display_name(conn, s) or s) for s in symbols], args.asset)
 
         ts, c = load_closes(conn, symbol)
         if ts is None or not len(c):
             print(f"{symbol} has no price data.")
             sys.exit(1)
         raw_ts = ts
-        cutoff = (datetime.strptime(args.date, '%Y-%m-%d').timestamp() + 86400
+        # the cutoff is the local midnight that ENDS the as-of day: a bar
+        # is stamped at its own day's midnight, so only the bars STAMPED
+        # BEFORE it belong to the as-of day or earlier - the 24/7 assets'
+        # bar of the following day must not leak into a past check
+        cutoff = (midnight_ts(args.date) + 86400
                   if args.date else None)
         if cutoff is not None:
-            keep = ts <= cutoff
+            keep = ts < cutoff
             ts, c = ts[keep], c[keep]
         if not len(c):
             print(f"{symbol} has no price data up to {args.date}.")
@@ -305,12 +383,12 @@ def main(argv=None):
 
         use_color = not args.no_color
         entry = args.entry if args.entry is not None else float(c[-1])
-        anchor = datetime.fromtimestamp(int(ts[-1])).strftime('%Y-%m-%d')
+        anchor = bar_datetime(ts[-1]).strftime('%Y-%m-%d')
         name = get_display_name(conn, symbol) or symbol
 
         sigma, source, sigma_date, stale = predicted_vol(conn, symbol,
                                                          raw_ts, float(ts[-1]),
-                                                         as_of=args.date)
+                                                         as_of=(args.date.isoformat() if args.date else None))
         realized = None
         if len(c) >= 21:
             rets = (c[-21:] / c[-22:-1] - 1) * 100

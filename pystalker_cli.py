@@ -13,7 +13,7 @@ here and not restored). One command per tool:
 
   update       Update all assets' data (the File > Update All Stock Data
                twin): every asset from the source that serves it.
-    --db --symbol --no-color
+    --db --asset --no-color
 
   scanner      The fused scanner: the channel scanner and the supertrend
                scanner in one command - the drawn channels (near a line,
@@ -78,7 +78,7 @@ Usage:
   python pystalker_cli.py operations
   python pystalker_cli.py operations --asset BTC --planned
   python pystalker_cli.py update
-  python pystalker_cli.py update --symbol AAPL
+  python pystalker_cli.py update --asset AAPL
   python pystalker_cli.py scanner                    (channels + supertrend)
   python pystalker_cli.py scanner --channels
   python pystalker_cli.py scanner --supertrend --multiplier 3
@@ -342,7 +342,7 @@ def _bars_snapshot(database, symbol):
 def build_update_parser(parser):
     """The update command's flags."""
     parser.add_argument('--db', default=DB_DEFAULT, help=f"path to the database (default: {DB_DEFAULT})")
-    parser.add_argument('--symbol', default=None,
+    parser.add_argument('--asset', default=None,
                         help="update a single asset instead of all (the exact database symbol)")
     parser.add_argument('--no-color', action='store_true',
                         help="plain text without ANSI colors")
@@ -359,12 +359,12 @@ def run_update(args):
     data_manager = DataManager()
 
     symbols = database.get_symbols()
-    if args.symbol is not None:
-        if args.symbol not in symbols:
-            print(f"Symbol not found in the database: {args.symbol}")
+    if args.asset is not None:
+        if args.asset not in symbols:
+            print(f"Asset not found in the database: {args.asset}")
             database.close()
             sys.exit(1)
-        symbols = [args.symbol]
+        symbols = [args.asset]
 
     if not symbols:
         print("No symbols in the database. Download some data first.")
