@@ -46,6 +46,13 @@ week's data and ranks the candidates for the NEXT week:
        won 65% of the weeks first, then the other 2026 clusters) and
        the pool is where the candidates come from.
 
+THE TICKERS ARE SHOWN AS SOURCE/TICKER - Phemex/SNXXUSDT, Yahoo/SOXL,
+Pionex/... - each asset's data source read from its settings table
+(the default source, which the application never writes there, is
+Yahoo), so the assets of several data sources are told apart even when
+they share a name. A row with a personalized display name shows
+'Name (Source/Ticker)'.
+
 The recommendation for the week after the last data day (the --date
 flag runs it as of a past day: only the bars of that day or earlier are
 seen - for the 24/7 assets too, whose bar of the following day is stamped
@@ -174,6 +181,41 @@ def get_display_name(conn, symbol):
         return None
 
 
+# the data sources' short names for the listings (the application's own
+# sources; a source it does not know is capitalized instead)
+SOURCE_LABELS = {'yahoo': 'Yahoo', 'phemex': 'Phemex', 'pionex': 'Pionex'}
+
+
+def data_source(conn, symbol):
+    """The asset's data source - the data_source of its settings table,
+    'yahoo' when none is stored (the default source the application
+    never writes)."""
+    try:
+        row = conn.execute(
+            f'SELECT value FROM "{symbol}_settings" WHERE key = ?',
+            ('data_source',)).fetchone()
+        src = row[0] if row and row[0] else None
+    except sqlite3.OperationalError:
+        src = None
+    return (src or 'yahoo').lower()
+
+
+def ticker_label(conn, symbol):
+    """The ticker the way this program shows it - SOURCE/TICKER - so the
+    assets of several data sources are told apart even when they share a
+    name (the user's request: SNXXUSDT shows as Phemex/SNXXUSDT)."""
+    src = data_source(conn, symbol)
+    return f"{SOURCE_LABELS.get(src, src.capitalize())}/{symbol}"
+
+
+def asset_label(conn, symbol):
+    """The ASSET cell: 'Name (Source/Ticker)' when the asset has a
+    personalized display name, 'Source/Ticker' otherwise."""
+    name = get_display_name(conn, symbol)
+    tick = ticker_label(conn, symbol)
+    return f"{name} ({tick})" if name else tick
+
+
 def load_closes(conn, symbol):
     """(timestamps, closes) of the asset's daily bars; empty when it
     has no table."""
@@ -292,26 +334,30 @@ def latest_fuel(conn, symbol, first_day, as_of=None):
     return None, None, None, None
 
 
-def resolve_asset(assets, text):
+def resolve_asset(assets, text, show=None):
     """The asset behind an --asset value: THE ONE RULE of the console
     programs - its official symbol, its personalized display name, or an
     unambiguous part of either, all case-insensitive; an EXACT symbol or
     display name wins over the parts. Exits with a clean message when
     nothing matches or several do (the candidates are listed). assets:
     (symbol, display name) pairs, the symbol standing in when an asset has
-    no display name."""
+    no display name. show: how a ticker is written in the messages (the
+    bare symbol by default - these programs pass their Source/Ticker)."""
     typed = text.strip().lower()
+    shown = show or (lambda s: s)
     matches = ([(s, n) for s, n in assets
                 if typed and typed in (s.lower(), n.lower())]
                or [(s, n) for s, n in assets
                    if typed and (typed in s.lower() or typed in n.lower())])
     if not matches:
-        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in assets[:8])
+        hint = ', '.join(shown(s) if n == s else f"{shown(s)} ({n})"
+                        for s, n in assets[:8])
         print(f"Asset \"{text}\" is not in the database. Stored assets: {hint}"
               f"{' ...' if len(assets) > 8 else ''}")
         sys.exit(1)
     if len(matches) > 1:
-        hint = ', '.join(s if n == s else f"{s} ({n})" for s, n in matches[:8])
+        hint = ', '.join(shown(s) if n == s else f"{shown(s)} ({n})"
+                        for s, n in matches[:8])
         print(f"\"{text}\" matches several assets: {hint}"
               f"{' ...' if len(matches) > 8 else ''} - be more specific")
         sys.exit(1)
@@ -365,7 +411,8 @@ def main(argv=None):
         if args.asset is not None:
             focus, _ = resolve_asset(
                 [(s, get_display_name(conn, s) or s) for s in symbols],
-                args.asset)
+                args.asset,
+                show=lambda s: ticker_label(conn, s))
 
         # the anchor: the newest bar at or before --date (or the newest).
         # The cutoff is the local midnight that ENDS the as-of day: a bar
@@ -434,7 +481,8 @@ def main(argv=None):
               f"(the pool week {pool_week[0]}-W{pool_week[1]:02d}, "
               f"the 2026 strategy report's five rules)")
         if idx_moves:
-            parts = '  '.join(f"{s} {p:+.1f}%" for s, p in idx_moves.items())
+            parts = '  '.join(f"{ticker_label(conn, s)} {p:+.1f}%"
+                               for s, p in idx_moves.items())
             print(f"the completed week: {parts} -> the regime {regime} "
                   f"(persists only 43% of the weeks - the direction is "
                   f"NOT forecast, see below)")
@@ -482,7 +530,7 @@ def main(argv=None):
             f_score = (prob * 10.0) if prob is not None else 0.0
             total = v_score + e_score + f_score + c_score
             candidates.append({
-                'symbol': s, 'name': get_display_name(conn, s) or s,
+                'symbol': s, 'label': asset_label(conn, s),
                 'pct': pct, 'close': last, 'vehicle': vehicle,
                 'v_score': v_score, 'e_score': e_score, 'f_score': f_score,
                 'c_score': c_score, 'total': total, 'cluster': cluster,
@@ -507,7 +555,6 @@ def main(argv=None):
             focus_row = next((c for c in candidates
                               if c['symbol'] == focus), None)
             if focus_row is None:
-                nm = get_display_name(conn, focus) or focus
                 if focus in closes:
                     fpct, _ = weekly_move(*closes[focus], pool_week,
                                           prev_week)
@@ -517,7 +564,8 @@ def main(argv=None):
                            else "it has no bars in the completed week")
                 else:
                     why = "it has no bars"
-                print(f"--asset {nm} ({focus}) is OUTSIDE the pool: {why}.")
+                print(f"--asset {asset_label(conn, focus)} is OUTSIDE "
+                      f"the pool: {why}.")
                 print("(the pool is the explosion zone - lower --min-move "
                       "to widen it)")
                 return
@@ -528,9 +576,12 @@ def main(argv=None):
 
         # the table
         if focus is not None:
-            print(f"--asset {focus_row['name']}: rank {rank} of "
+            print(f"--asset {focus_row['label']}: rank {rank} of "
                   f"{len(candidates)} in the pool\n")
-        hdr = (f"{'RANK':<5}{'ASSET':<22}{'LAST WK':>9}  {'VEHICLE':<36}"
+        # the ASSET column widens to fit its longest cell - "Name
+        # (Source/Ticker)" is longer than a bare ticker
+        asset_w = max([len('ASSET')] + [len(cd['label']) for cd in rows])
+        hdr = (f"{'RANK':<5}{'ASSET':<{asset_w}}{'LAST WK':>9}  {'VEHICLE':<36}"
                f"{'FUEL (vol / p_high) [w/j]':<27}{'SCORE':>6}")
         print(hdr)
         for idx, cd in enumerate(rows, 1):
@@ -545,7 +596,8 @@ def main(argv=None):
             pct_s = colored(f"{cd['pct']:+8.1f}%", color, use_color)
             score_s = colored(f"{cd['total']:>5.1f}", GREEN if i == 1 else None,
                               use_color, bold=(i == 1))
-            print(f"{i:<5}{cd['name']:<22}{pct_s}  {cd['vehicle']:<36}"
+            print(f"{i:<5}{cd['label']:<{asset_w}}{pct_s}  "
+                  f"{cd['vehicle']:<36}"
                   f"{fuel:<27}{score_s}")
         print("\n(the score = the vehicle 0-10 + the explosion 0-10 + the "
               "fuel 0-10 + the cluster 0-5; the components below)")
@@ -555,14 +607,14 @@ def main(argv=None):
         print()
         if focus is not None and rank > 1:
             print(colored(f"THE REQUESTED ASSET FOR THE NEXT WEEK: "
-                          f"{best['name']} (rank {rank} of "
+                          f"{best['label']} (rank {rank} of "
                           f"{len(candidates)} - the pool's #1 is "
-                          f"{candidates[0]['name']})", GREEN, use_color,
+                          f"{candidates[0]['label']})", GREEN, use_color,
                           bold=True))
         else:
-            print(colored(f"THE RECOMMENDATION FOR THE NEXT WEEK: {best['name']}",
+            print(colored(f"THE RECOMMENDATION FOR THE NEXT WEEK: {best['label']}",
                           GREEN, use_color, bold=True))
-        print(f"  {best['name']} ({best['symbol']}) moved {best['pct']:+.1f}% "
+        print(f"  {best['label']} moved {best['pct']:+.1f}% "
               f"in the completed week - the explosion zone - and its vehicle "
               f"is a {best['vehicle']}.")
         pts = [f"the vehicle score {best['v_score']}/10 (Rule 1: the 3x "

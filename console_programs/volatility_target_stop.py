@@ -39,32 +39,47 @@ meaningful distance from the entry - and it equals 0.9x sigma_week
 about one weekly sigma, the classic size for a week-long position.
 --stop-times overrides the multiple.
 
-THE CALIBRATED BEST TARGET: the mirror measurement, fixed to THE
-5-DAY HOLD (the weekly strategy's - the user's final word: "make the
-target reach in 5 days only, forget about 3, 4, 6 and 7 days") - the
-same 48 weekly winners, their maximum FAVORABLE excursion within the
-5 bars after the week's baseline close (the touched extreme: the
-high for a long, the low for a short), in units of the same honest
-as-of sigma_day, on the 26 winners with the walk's honest call (the
-walk covers through 2026-10-28 - the never-walked SNXX family and
-the post-walk weeks have none). The winners travel several sigmas in
-their winning week (the median favorable excursion: 10.27x), and the
-fraction reaching K x sigma_day within those 5 bars:
+THE CALIBRATED BEST TARGET: the mirror measurement - the same 48 weekly
+winners, their maximum FAVORABLE excursion within N bars after the
+week's baseline close (the touched extreme: the high for a long, the
+low for a short), in units of the same honest as-of sigma_day, on the
+26 winners with the walk's honest call (the never-walked SNXX family
+and the post-walk weeks have none). The hold is --days, 3 to 22 bars
+(a trading month); ITS DEFAULT IS THE WEEK (5 bars - the weekly
+strategy's hold, the user's request). The winners travel several
+sigmas (the median favorable excursion runs from 5.84x within 3 bars
+to 15.60x within 22), and at the default 5-day hold the fraction
+reaching K x sigma_day is
 
      1.0x sigma_day    100%        3.0x sigma_day     96%
      1.5x             100%        4.0x               92%
      2.0x             100%        5.0x               88%
      2.24x (1x sigma_week) 100%   4.47x (2x sigma_week) 88%
 
-THE BEST TARGET (the user's rule, the largest K still reached by at
-least two thirds of the winners): 6.25x sigma_day (19/26 = 73%
-reach), against the 2x stop a 3.1:1 reward:risk. --target-times
-overrides the K.
+THE BEST TARGET per hold (the user's rule, the largest K still reached
+by at least two thirds of the winners; the count out of 26):
+
+   3 days 3.75x (18)    4 days 4.75x (18)    5 days 6.25x (19)
+   6 days 7.25x (18)    7 days 8.00x (18)    8 days 8.25x (19)
+   9 days 8.50x (18)   10 days 8.50x (18)   11 days 9.50x (18)
+  12 days 9.75x (18)   13 days 10.75x (18)  14 days 10.75x (18)
+  15 days 11.25x (18)  16 days 11.25x (18)  17 days 11.25x (18)
+  18 days 11.25x (18)  19 days 12.50x (18)   20 days 12.75x (18)
+  21 days 12.75x (18)  22 days 12.75x (19)
+
+At the default 5-day hold the target is 6.25x sigma_day (19/26 = 73%
+reach), against the 2x stop a 3.1:1 reward:risk; at a trading month
+(21 days) it is 12.75x sigma_day (18/26 = 69% - about 2.8x the monthly
+sigma). THE HONEST CAVEAT for the holds beyond the week: the winners
+were chosen as WEEKLY winners, so a longer hold looks past their
+winning week - the program prints the note with every such hold (an
+extrapolation of the weekly calibration, not a measurement of monthly
+winners). --target-times overrides the K.
 
 The program prints THE TARGET LADDER - the stop ladder's exact rungs
 (1x, 1.5x, 2x, 3x sigma_day, 1x and 2x sigma_week) plus the
 recommended K as its own rung, each row with its PRICE LEVEL, its
-percent distance and its reach within the 5-day hold, the <==
+percent distance and its reach within the chosen hold, the <==
 marking the recommendation - THE RECOMMENDED target (with its
 reward:risk against the recommended stop), the whole STOP LADDER, THE
 RECOMMENDED stop, and THE POSITION that makes the stop survivable
@@ -92,6 +107,7 @@ Usage:
   python console_programs/volatility_target_stop.py --asset SPY --entry 612.50 --stop-times 3
   python console_programs/volatility_target_stop.py --asset MRNA --date 2026-11-20
   python console_programs/volatility_target_stop.py --asset SOXL --target
+  python console_programs/volatility_target_stop.py --asset SOXL --days 21
   python console_programs/volatility_target_stop.py --asset SOXL --target-times 3
 """
 import argparse
@@ -118,42 +134,80 @@ DB_DEFAULT = str(Path.home() / '.pystalker' / 'pystalker.db')
 STOP_TIMES_DEFAULT = 2.0
 SQRT5 = 5 ** 0.5
 
-# THE CALIBRATED BEST TARGET for THE 5-DAY HOLD (the docstring's
-# calibration): the largest K x sigma_day still reached by at least
-# two thirds of the 26 winners with the honest walk sigma - the hold
-# is THE WEEK, fixed (the user's final word: "make the target reach
-# in 5 days only, forget about 3, 4, 6 and 7 days")
-TARGET_TIMES_DEFAULT = 6.25
-# the winners' median favorable excursion (K x sigma_day) within the
-# 5 bars - the context of the reach numbers
-TARGET_MEDIAN_EXCURSION = 10.27
+# THE CALIBRATED BEST TARGET per hold (the docstring's calibration):
+# the largest K x sigma_day still reached by at least two thirds of the
+# 26 winners with the honest walk sigma. The hold is --days, 3 to 22
+# bars (a trading month), its default THE WEEK (5) - the user's request
+TARGET_DAYS = tuple(range(3, 23))
+DAYS_DEFAULT = 5
+TARGET_BEST = {
+    3: (3.75, 18),
+    4: (4.75, 18),
+    5: (6.25, 19),
+    6: (7.25, 18),
+    7: (8.0, 18),
+    8: (8.25, 19),
+    9: (8.5, 18),
+    10: (8.5, 18),
+    11: (9.5, 18),
+    12: (9.75, 18),
+    13: (10.75, 18),
+    14: (10.75, 18),
+    15: (11.25, 18),
+    16: (11.25, 18),
+    17: (11.25, 18),
+    18: (11.25, 18),
+    19: (12.5, 18),
+    20: (12.75, 18),
+    21: (12.75, 18),
+    22: (12.75, 19),
+}
+TARGET_TIMES_DEFAULT = TARGET_BEST[DAYS_DEFAULT][0]
+# the winners' median favorable excursion (K x sigma_day) per hold -
+# the context of the reach numbers
+TARGET_MEDIAN_EXCURSION = {
+    3: 5.84, 4: 7.41, 5: 10.27, 6: 10.83, 7: 12.11, 8: 12.28, 9: 12.28,
+    10: 12.28, 11: 12.28, 12: 12.80, 13: 13.90, 14: 14.63, 15: 14.84,
+    16: 14.84, 17: 14.84, 18: 15.40, 19: 15.40, 20: 15.40, 21: 15.60,
+    22: 15.60,
+}
 # THE CALIBRATION'S REACH, one source of truth: of the 26 winners
-# with the honest walk sigma, how many reach K x sigma_day within the
-# 5-day hold - the ladder's REACH column and the notes derive from it
+# with the honest walk sigma, how many reach K x sigma_day within each
+# hold - one count per hold in TARGET_DAYS order (the generated block
+# of the measurement, copied verbatim). The ladder's REACH column and
+# the notes derive from it
 TARGET_REACH_N = 26
 TARGET_REACH = {
-    1.0: 26,
-    1.5: 26,
-    2.0: 26,
-    3.0: 25,
-    4.0: 24,
-    5.0: 23,
-    SQRT5: 26,          # 1x sigma_week
-    2 * SQRT5: 23,     # 2x sigma_week
-    3.75: 25,
-    4.75: 23,
-    6.25: 19,           # the calibrated best
-    7.25: 15,
-    8.0: 14,
+    1.0: (24, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26),
+    1.5: (23, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26),
+    2.0: (23, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26),
+    SQRT5: (23, 24, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26),
+    3.0: (21, 21, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26),
+    2 * SQRT5: (16, 19, 23, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25),
+    4.0: (16, 20, 24, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26),
+    5.0: (15, 17, 23, 23, 23, 23, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25),
+    6.0: (11, 13, 20, 22, 22, 22, 23, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25),
+    7.0: (10, 13, 16, 19, 21, 22, 22, 22, 22, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24),
+    8.0: (8, 11, 14, 16, 18, 19, 20, 20, 20, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23),
+    9.0: (5, 9, 13, 14, 15, 16, 17, 17, 18, 19, 19, 19, 21, 21, 22, 22, 22, 23, 23, 23),
+    10.0: (5, 9, 13, 14, 15, 15, 16, 17, 17, 17, 18, 18, 20, 20, 20, 21, 22, 22, 22, 22),
+    11.0: (5, 7, 11, 11, 13, 13, 14, 15, 16, 16, 17, 17, 18, 18, 18, 18, 21, 21, 21, 21),
+    12.0: (4, 5, 10, 11, 13, 13, 13, 13, 13, 13, 15, 15, 16, 16, 16, 16, 18, 19, 19, 19),
+    13.0: (4, 5, 7, 10, 11, 12, 12, 12, 12, 12, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17),
+    14.0: (2, 3, 6, 10, 10, 11, 11, 11, 11, 11, 12, 14, 15, 15, 15, 15, 16, 16, 16, 16),
+    15.0: (2, 3, 5, 7, 7, 8, 10, 10, 10, 10, 10, 11, 11, 12, 12, 13, 14, 14, 14, 14),
+    16.0: (0, 1, 4, 7, 7, 8, 9, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 12, 12),
+    18.0: (0, 0, 3, 5, 5, 5, 5, 5, 6, 6, 6, 6, 8, 8, 8, 8, 9, 9, 9, 9),
+    20.0: (0, 0, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 5, 6, 6, 7, 7),
 }
 
 
-def reach_count(K):
-    """The calibration's reach count for K within the 5-day hold,
+def reach_count(K, days):
+    """The calibration's reach count for K within the `days`-day hold,
     None when K was never measured."""
-    for mk, count in TARGET_REACH.items():
+    for mk, counts in TARGET_REACH.items():
         if abs(K - mk) < 1e-9:
-            return count
+            return counts[days - TARGET_DAYS[0]]
     return None
 
 GREEN = '\033[32m'
@@ -330,12 +384,19 @@ def main(argv=None):
                         help=f"the stop as K times the predicted daily "
                              f"volatility (default: {STOP_TIMES_DEFAULT:g}, "
                              f"the measured best for the weekly strategy)")
+    parser.add_argument('--days', type=int, choices=TARGET_DAYS,
+                        default=DAYS_DEFAULT, metavar='N',
+                        help=f"the target's hold in trading days "
+                             f"(3-22; default: {DAYS_DEFAULT}, the weekly "
+                             f"strategy's hold)")
     parser.add_argument('--target-times', type=float, default=None,
                         metavar='K',
                         help="the target as K times the predicted daily "
                              "volatility, overriding the calibrated best "
-                             f"(default: {TARGET_TIMES_DEFAULT:g}x, the "
-                             "measured best for the 5-day hold)")
+                             f"for the chosen --days (default: the "
+                             f"calibration's, "
+                             f"{TARGET_TIMES_DEFAULT:g}x at {DAYS_DEFAULT} "
+                             f"days)")
     parser.add_argument('--risk', type=float, default=1.0, metavar='PCT',
                         help="the account risk percent for the position "
                              "size line (default: 1)")
@@ -473,11 +534,13 @@ def main(argv=None):
                       f"rising to {price:.2f} is the exit)")
 
         if show_target:
+            days = args.days
+            best_K, best_count = TARGET_BEST[days]
             K_t = (args.target_times if args.target_times is not None
-                   else TARGET_TIMES_DEFAULT)
+                   else best_K)
 
             print(f"\nTHE TARGET LADDER (K x the predicted daily "
-                  f"volatility, the reach within the 5-day hold):")
+                  f"volatility, the reach within the {days}-day hold):")
             print(f"{'K':>6}{'LEVEL':>12}{'DISTANCE':>10}{'REACH':>8}   note")
             # THE STOP LADDER'S EXACT RUNGS (the user's request: "the
             # stop ladder was great and I want the same with targets")
@@ -491,16 +554,13 @@ def main(argv=None):
                     (SQRT5, '1x sigma_week (the weekly one-sigma)'),
                     (2 * SQRT5, '2x sigma_week - the wide')]
             if not any(abs(K - K_t) < 1e-9 for K, _ in rows):
-                count = reach_count(K_t)
                 if args.target_times is not None:
                     best_note = '(your --target-times)'
-                elif count:
-                    best_pct = count / TARGET_REACH_N
+                else:
+                    best_pct = best_count / TARGET_REACH_N
                     best_note = (f"THE MEASURED BEST ({best_pct:.0%} of "
                                  f"the 2026 winners reached it within "
-                                 f"5 days)")
-                else:
-                    best_note = 'the recommendation'
+                                 f"{days} days)")
                 best = (K_t, best_note)
                 if K_t < SQRT5:
                     # among the day multiples, in its sorted place
@@ -513,9 +573,11 @@ def main(argv=None):
                     rows.append(best)      # beyond the weekly sigmas
             for K, note in rows:
                 mark = '  <==' if abs(K - K_t) < 1e-9 else ''
-                count = reach_count(K)
+                count = reach_count(K, days)
+                if count is None and abs(K - best_K) < 1e-9:
+                    count = best_count          # the best K at its own hold
                 reach_txt = (f"{count / TARGET_REACH_N:>7.0%}"
-                             if count is not None else '-'.rjust(7))
+                              if count is not None else '-'.rjust(7))
                 lvl = target_price(K)
                 if lvl <= 0:
                     # a short's target below zero: no price can ever
@@ -528,31 +590,38 @@ def main(argv=None):
                       f"{K * sigma:>9.2f}%{reach_txt}   {note}{mark}")
 
             price_t = target_price(K_t)
-            cal_count = (reach_count(K_t)
-                         if args.target_times is None else None)
             print()
             if price_t <= 0:
-                print(colored(f"THE RECOMMENDED TARGET: beyond zero - no "
-                              f"reachable target at {K_t:g}x the volatility "
-                              f"on the short side",
+                print(colored(f"THE RECOMMENDED TARGET ({days} days): beyond "
+                              f"zero - no reachable target at {K_t:g}x the "
+                              f"volatility on the short side",
                               RED, use_color, bold=True))
             else:
-                print(colored(f"THE RECOMMENDED TARGET: {price_t:.2f}  "
-                              f"({K_t * sigma:.2f}% "
+                print(colored(f"THE RECOMMENDED TARGET ({days} days): "
+                              f"{price_t:.2f}  ({K_t * sigma:.2f}% "
                               f"{'above' if long_side else 'below'} the entry)",
                               GREEN, use_color, bold=True))
             print(f"  {K_t:g}x the predicted daily volatility "
                   f"({sigma:.2f}%/day)"
                   + ("  (your --target-times)" if args.target_times is not None
-                     else " - the calibration's best for the 5-day hold: "
+                     else f" - the calibration's best for a {days}-day hold: "
                           "the largest K still reached by at least two "
                           "thirds of the winners"))
-            if cal_count:
-                print(f"  the calibration: {cal_count}/{TARGET_REACH_N} = "
-                      f"{cal_count / TARGET_REACH_N:.0%} of the 2026 "
-                      f"weekly winners reached {K_t:g}x within 5 days "
+            if args.target_times is None:
+                print(f"  the calibration: {best_count}/{TARGET_REACH_N} = "
+                      f"{best_count / TARGET_REACH_N:.0%} of the 2026 "
+                      f"weekly winners reached {K_t:g}x within {days} days "
                       f"(their median favorable excursion: "
-                      f"{TARGET_MEDIAN_EXCURSION:.2f}x)")
+                      f"{TARGET_MEDIAN_EXCURSION[days]:.2f}x)")
+                if days > 7:
+                    # the honest caveat: the winners were chosen as
+                    # WEEKLY winners - a longer hold looks past their
+                    # winning week
+                    print(f"  NOTE: the winners were WEEKLY winners - a "
+                          f"{days}-day hold looks {days - 5} trading days "
+                          f"past their winning week: an extrapolation of "
+                          f"the weekly calibration, not a measurement of "
+                          f"monthly winners")
             print(f"  the reward:risk against the recommended stop: "
                   f"{K_t:g}x vs {args.stop_times:g}x = "
                   f"{K_t / args.stop_times:.1f}:1")
