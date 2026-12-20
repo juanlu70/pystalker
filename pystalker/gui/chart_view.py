@@ -1,16 +1,33 @@
 """
 PyStalker - Chart View using PyQtGraph for high performance
 """
+import html
+import math
 import os
 import numpy as np
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QMenu, QColorDialog
 from PyQt6.QtCore import pyqtSignal, Qt, QTimer, QPointF
-from PyQt6.QtGui import QWheelEvent, QMouseEvent, QKeyEvent, QCursor, QPixmap
+from PyQt6.QtGui import (QWheelEvent, QMouseEvent, QKeyEvent, QCursor, QPixmap,
+                         QFont, QFontMetricsF)
 import pyqtgraph as pg
 import pandas as pd
 
 from ..core.indicators import PlotLine
 from .shared import PriceAxisItem
+
+# the title block of the big graph box: the asset's name in TITLE_POINTS,
+# and under it - centered, in a small line - where the asset's data comes
+# from (Yahoo, Phemex or Pionex). The plotting library fixes the title's
+# row at TITLE_ROW_PIXELS, which fits the name's line. With the small line
+# the row is made only as high as the letters need: the margin above the
+# text, the name's line and the small line's letters - the spare space of
+# the lines and the margin below them are left out, as the library does
+# for the name alone - so the graph box gives up little of its height
+TITLE_POINTS = 14
+SOURCE_POINTS = 8
+SOURCE_COLOR = '#b8b8b8'
+TITLE_ROW_PIXELS = 30
+TITLE_MARGIN = 4              # the text block's margin (the same above and below)
 
 
 class OverlayLine:
@@ -392,8 +409,11 @@ class ChartView(QWidget):
         self.indicator_curves = []
         self.drawings = []
         # the title shown in the big graph box: the personalized display
-        # name when the asset has one, the official symbol otherwise
+        # name when the asset has one, the official symbol otherwise; and
+        # under it, in a small line, where the asset's data comes from
+        # (None for a chart that mixes several assets: a spread, an overlap)
         self.title_text = None
+        self.source_text = None
         self.drawing_trendline = False
         self._drawing_type = 'trendline'
         self._needs_view_reset = False
@@ -1768,7 +1788,44 @@ class ChartView(QWidget):
         """Set the title shown in the big graph box (the personalized name);
         plot redraws keep using it until it is changed again."""
         self.title_text = text
-        self.plot_widget.setTitle(text, color='w', size='14pt')
+        self._apply_title(self.symbol)
+
+    def set_data_source(self, text):
+        """Set the small line under the title: where the asset's data comes
+        from (None hides the line); plot redraws keep using it."""
+        self.source_text = text or None
+        self._apply_title(self.symbol)
+
+    def _title_row_height(self):
+        """The height of the title's row: the plotting library's own height
+        for the name alone; with the small line under it, the margin above
+        the text, the name's line and the small line's letters (its ascent
+        and descent), and one pixel more."""
+        if not self.source_text:
+            return TITLE_ROW_PIXELS
+        family = self.plot_widget.font().family()
+        name_line = QFontMetricsF(QFont(family, TITLE_POINTS)).height()
+        small = QFontMetricsF(QFont(family, SOURCE_POINTS))
+        letters = small.ascent() + small.descent()
+        return int(math.ceil(TITLE_MARGIN + name_line + letters + 1))
+
+    def _apply_title(self, symbol):
+        """Show the title block - the name, and under it the data source's
+        small centered line when there is one - and give its row the height
+        the lines need."""
+        name = html.escape(str(self.title_text or symbol or ''))
+        if self.source_text:
+            title = (f"<div style='white-space: nowrap'>{name}</div>"
+                     f"<div style='font-size:{SOURCE_POINTS}pt; font-weight:normal; "
+                     f"color:{SOURCE_COLOR}; text-align:center; white-space: nowrap'>"
+                     f"{html.escape(self.source_text)}</div>")
+        else:
+            title = name
+        self.plot_widget.setTitle(title, color='w', size=f'{TITLE_POINTS}pt')
+        height = self._title_row_height()
+        item = self.plot_widget.plotItem
+        item.titleLabel.setMaximumHeight(height)
+        item.layout.setRowFixedHeight(0, height)
 
     def plot_candlesticks(self, df: pd.DataFrame, symbol: str):
         self._full_df = df
@@ -1859,7 +1916,7 @@ class ChartView(QWidget):
         
         self.update_ohlc_legend()
         
-        self.plot_widget.setTitle(self.title_text or symbol, color='w', size='14pt')
+        self._apply_title(symbol)
         
         if len(self.overlay_lines) > 0:
             self.plot_widget.addLegend(offset=(10, 30))
