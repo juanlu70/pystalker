@@ -1,0 +1,20 @@
+$ console_programs/next_week_recommendation.py --date 2026-12-12
+Report generated: 2026-12-14 09:48:24 Romance Standard Time
+NEXT WEEK RECOMMENDATION - the week after 2026-12-11 (the pool week 2026-W50, the 2026 strategy report's five rules)
+the completed week: Yahoo/SPY -3.4%  Yahoo/SOXX -6.4%  Yahoo/^VIX +21.0% -> the regime risk-off (persists only 43% of the weeks - the direction is NOT forecast, see below)
+the explosion zone (>= 10% last week): 47 asset(s)
+
+Traceback (most recent call last):
+  File "C:/msys64/home/jmarti19/src/mio/pystalker/console_programs/next_week_recommendation.py", line 670, in <module>
+    main()
+    ~~~~^^
+  File "C:/msys64/home/jmarti19/src/mio/pystalker/console_programs/next_week_recommendation.py", line 527, in main
+    pv, prob, src, date_f = latest_fuel(conn, s, first_day,
+                            ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+                                        as_of=args.date)
+                                        ^^^^^^^^^^^^^^^^
+  File "C:/msys64/home/jmarti19/src/mio/pystalker/console_programs/next_week_recommendation.py", line 327, in latest_fuel
+    (symbol, as_of + 'T23:59:59')).fetchall()
+             ~~~~~~^~~~~~~~~~~~~
+TypeError: unsupported operand type(s) for +: 'datetime.date' and 'str'
+

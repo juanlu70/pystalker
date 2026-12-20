@@ -1256,6 +1256,13 @@ class PyStalkerWindow(QMainWindow):
             tab.chart_view.chart_style = 'line'
             self.database.save_chart_style(symbol, 'line')
         
+        # the small line under the chart's title: where the asset's data
+        # comes from (a spread or an overlap mixes several assets: no line)
+        if asset.is_spread or asset.is_overlap:
+            tab.chart_view.set_data_source(None)
+        else:
+            tab.chart_view.set_data_source(self._chart_source_label(symbol))
+        
         tab.load_data(df, symbol, interval)
         self.chart_tabs.update_tab_label(symbol, interval,
                                          self.database.get_display_name(symbol) or None)
@@ -1396,6 +1403,15 @@ class PyStalkerWindow(QMainWindow):
 
     # friendly names of the data providers (shown in the rename dialog)
     DATA_SOURCE_LABELS = {'yahoo': 'Yahoo Finance', 'phemex': 'Phemex', 'pionex': 'Pionex'}
+    # the same sources as the small line under the chart's title names them
+    CHART_SOURCE_LABELS = {'yahoo': 'Yahoo', 'phemex': 'Phemex', 'pionex': 'Pionex'}
+
+    def _chart_source_label(self, symbol: str):
+        """Where the asset's data comes from, for the small line under the
+        chart's title (a source the application does not know is shown
+        capitalized instead of being hidden)."""
+        source = (self.database.load_data_source(symbol) or 'yahoo').lower()
+        return self.CHART_SOURCE_LABELS.get(source, source.capitalize())
 
     def on_rename_graph(self, symbol: str):
         """Rename an asset: the personalized name shown in the program (ticker
