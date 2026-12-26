@@ -1257,11 +1257,14 @@ class PyStalkerWindow(QMainWindow):
             self.database.save_chart_style(symbol, 'line')
         
         # the small line under the chart's title: where the asset's data
-        # comes from (a spread or an overlap mixes several assets: no line)
+        # comes from (a spread or an overlap mixes several assets: no line;
+        # a copy shows the bars of the asset it mirrors, so its line is
+        # that asset's source - the copy stores no source of its own)
         if asset.is_spread or asset.is_overlap:
             tab.chart_view.set_data_source(None)
         else:
-            tab.chart_view.set_data_source(self._chart_source_label(symbol))
+            mirrored = getattr(asset, 'source_symbol', '')
+            tab.chart_view.set_data_source(self._chart_source_label(mirrored or symbol))
         
         tab.load_data(df, symbol, interval)
         self.chart_tabs.update_tab_label(symbol, interval,
